@@ -3001,7 +3001,7 @@ function textHTML(t){
       return '<span class="jumbo'+cls+'">'+parts.map(e=>'<span class="emo-nat">'+e+"</span>").join("")+"</span>";
     }
   }catch(e){}
-  return linkify(escapeHtml(s));
+  return linkify(escapeHtml(s)).replace(/\n/g,"<br>");
 }
 function iconBtn(svg,title,fn){
   const b=document.createElement("button"); b.className="act"; b.title=title; b.innerHTML=svg;
@@ -3773,8 +3773,12 @@ $("enter").addEventListener("click",start);
 ["room","secret","name"].forEach(id=>$(id).addEventListener("keydown",e=>{ if(e.key==="Enter") start(); }));
 $("sendBtn").addEventListener("click",sendMsg);
 $("input").addEventListener("input",()=>{ autosize(); toggleSend(); onTyping(); });
+/* phone keyboard: Enter makes a new line, send with the send button.
+   laptop/desktop: Enter sends, Shift+Enter makes a new line. */
+const TOUCH_KB=window.matchMedia&&window.matchMedia("(hover: none) and (pointer: coarse)").matches;
+if(TOUCH_KB) $("input").setAttribute("enterkeyhint","enter");
 $("input").addEventListener("keydown",e=>{
-  if(e.key==="Enter"&&!e.shiftKey){ e.preventDefault(); sendMsg(); }
+  if(e.key==="Enter"&&!e.shiftKey&&!TOUCH_KB&&!e.isComposing){ e.preventDefault(); sendMsg(); }
   if(e.key==="Escape"){ if(replyTo) clearReply(); else closeEmoji(); }
 });
 $("rbX").addEventListener("click",clearReply);
