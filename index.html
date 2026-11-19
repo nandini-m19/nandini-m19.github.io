@@ -898,6 +898,13 @@
   .ep-head input:focus{border-color:var(--teal-deep);box-shadow:0 0 0 3px rgba(var(--accent-rgb),.1)}
   .ep-x{background:none;border:none;color:var(--dim);font-size:22px;line-height:1;padding:0 6px}
   .ep-x:hover{color:var(--red)}
+  .ep-tone{flex:none;width:40px;height:40px;border-radius:11px;background:var(--ink-2);border:1px solid var(--hair);font-size:20px;line-height:1;display:grid;place-items:center;padding:0;transition:border-color .16s}
+  .ep-tone:hover{border-color:var(--teal-deep)}
+  .ep-tones{display:flex;gap:4px;flex-wrap:wrap}
+  .ep-tones[hidden]{display:none}
+  .ep-tones button{background:none;border:1px solid transparent;border-radius:10px;width:40px;height:40px;font-size:22px;line-height:1;display:grid;place-items:center;padding:0;transition:.12s}
+  .ep-tones button:hover{background:var(--surface-2)}
+  .ep-tones button.on{background:var(--surface-2);border-color:var(--teal-deep)}
   .ep-cats{display:flex;gap:5px;overflow-x:auto;padding:1px 0 3px;scrollbar-width:none}
   .ep-cats::-webkit-scrollbar{display:none}
   .ep-cats button{background:var(--ink-2);border:1px solid var(--hair-soft);color:var(--muted);border-radius:20px;padding:5px 11px;font-size:11.5px;white-space:nowrap;flex:none;transition:.14s}
@@ -1579,8 +1586,10 @@
     <div class="emopanel" id="emopanel">
       <div class="ep-head">
         <input id="emoQ" type="text" placeholder="Search emoji" autocomplete="off" maxlength="40">
+        <button class="ep-tone" id="emoTone" title="Skin tone">&#x270B;</button>
         <button class="ep-x" id="emoX" title="Close">&times;</button>
       </div>
+      <div class="ep-tones" id="emoTones" hidden></div>
       <div class="ep-cats" id="emoCats"></div>
       <div class="ep-grid" id="emoGrid"></div>
       <div class="ep-foot">Tip &middot; send one on its own and it arrives big</div>
@@ -1795,8 +1804,16 @@ const RENDER_WINDOW=300;           // bubbles drawn on open; the rest one tap aw
 const BRIDGE_KEEP_S=2*24*3600;     // old-version copies only need to outlive a reload
 const RC_EXPIRY=7*24*3600;         // receipt slots, seconds
 const PR_EXPIRY=24*3600;           // presence slots, seconds
-const NUDGE_EVERY=3*60*1000;       // at most one "message waiting" push per this
-const NUDGE_GRACE=20000;           // they look online but have not seen it after this long: push anyway
+/* Phone pushes for a message left while they are away. The push goes out the
+   moment we know nobody has the room on screen. We only hold back - briefly -
+   when one of their devices has the room open in front of them, so it can show
+   the message itself. Pushes too close together are folded into one, never
+   dropped. (This used to wait 20s whenever they merely LOOKED online - a
+   phone in a pocket or a tab in the background does for minutes - and then
+   said nothing at all for the next 3 minutes.) */
+const NUDGE_GRACE=7000;            // the room is on their screen: push if they have not seen it after this long
+const NUDGE_GAP_MIN=30000;         // the next push while they still have not looked waits at least this ...
+const NUDGE_GAP_MAX=5*60*1000;     // ... doubling each time up to this, until they catch up
 /* THE BRIDGE. A phone with the old version still open in a tab does not know
    about the room log: it only reads the old live packets and the old mailbox.
    Until every device has reloaded, everything we send is ALSO written in the
@@ -2271,7 +2288,7 @@ function onReceipt(m){
   if(!m.from||m.from===me.id) return;
   const prev=rcs.get(m.from)||{got:0,seen:0};
   const seen=Math.max(prev.seen,Number(m.seen)||0);
-  if(seen>prev.seen && !samePerson(m.name)) lastNudge=0;   // they caught up: the next away-message may push again
+  if(seen>prev.seen && !samePerson(m.name)){ lastNudge=0; nudgeStreak=0; }   // they caught up: the next away-message pushes at once
   rcs.set(m.from,{name:m.name||"",got:Math.max(prev.got,Number(m.got)||0),seen,at:Number(m.at)||0});
   paintAllTicks();
 }
@@ -2295,7 +2312,7 @@ function tickState(r){
    good first guess when we arrive, and the relay itself publishes their
    "gone" record (MQTT Last Will) the moment their connection dies.
    --------------------------------------------------------------------------- */
-function touchDev(id,name,how,at){
+function touchDev(id,name,how,at,m){
   if(!id||id===me.id) return;
   const d=devs.get(id)||{name:"",live:0,prOn:0,prAt:0};
   if(name) d.name=String(name).slice(0,40);
@@ -2303,9 +2320,44 @@ function touchDev(id,name,how,at){
   if(how==="live") d.live=now;
   else if(how==="pr-on"){ d.prOn=1; d.prAt=at||0; if(at&&Math.abs(now-at)<PR_FRESH) d.live=Math.max(d.live,now-Math.max(0,now-at)); }
   else if(how==="pr-off"){ d.prOn=0; if(d.live&&now-d.live<LIVE_WINDOW) d.live=now-LIVE_WINDOW; }
+  noteLooking(d,m);
   devs.set(id,d);
   rememberLastSeen();
   paintStatus();
+}
+/* LOOKING. "Online" only means a device is still connected, and a phone in a
+   pocket or a laptop tab in the background stays connected for minutes. So
+   every device also says whether the room is actually on its screen (fg) and
+   since when by its own clock (fs). Older versions do not say: unknown. */
+let prFg=-1, lookFg=-1, lookFs=0;
+function lookingNow(){ return roomOpen && !veiled && !document.hidden ? 1 : 0; }
+function lookStamp(){ const f=lookingNow(); if(f!==lookFg){ lookFg=f; lookFs=Date.now(); } return {fg:f,fs:lookFs}; }
+function noteLooking(d,m){
+  if(!m||(m.fg!==0&&m.fg!==1)) return;
+  const fs=Number(m.fs)||0;
+  /* one packet arrives once from every relay, not always in order: the newest
+     state wins (a clock put back by more than a few minutes starts afresh) */
+  if(d.fs===undefined||fs>=d.fs||d.fs-fs>10*60*1000){ d.fg=m.fg; d.fs=fs; }
+}
+/* tell the room straight away when this screen starts or stops showing it */
+function sayLooking(){
+  if(!topic||!anyLink()||lookingNow()===prFg) return;
+  publishLive({t:"ping"});
+  publishPresence();
+}
+/* where the other person's attention is right now:
+     "looking"  one of their devices has the room open on screen
+     "maybe"    a device of theirs is connected but has not said (older version)
+     "away"     nothing of theirs is connected, or all of it is in the background */
+function theirAttention(){
+  const now=Date.now(); let maybe=false;
+  for(const d of devs.values()){
+    if(!d.name||samePerson(d.name)) continue;
+    if(now-d.live>=LIVE_WINDOW) continue;
+    if(d.fg===1) return "looking";
+    if(d.fg===undefined) maybe=true;
+  }
+  return maybe?"maybe":"away";
 }
 /* everyone who is not us, folded by name: their phone and laptop are one person */
 function people(){
@@ -2350,12 +2402,13 @@ async function buildBye(){
 }
 async function publishPresence(){
   const ls=readyLinks(); if(!ls.length||!topic) return;
-  let body; try{ body=await encryptObj({t:"pr",rm:roomFP,on:1,from:me.id,name:me.name,at:Date.now()}); }catch(e){ return; }
+  const lk=lookStamp(); prFg=lk.fg;
+  let body; try{ body=await encryptObj({t:"pr",rm:roomFP,on:1,from:me.id,name:me.name,at:Date.now(),fg:lk.fg,fs:lk.fs}); }catch(e){ return; }
   ls.forEach(l=>linkSend(l,topic+"/pr/"+me.id,body,{qos:1,retain:true,properties:{messageExpiryInterval:PR_EXPIRY}},null,"mid"));
 }
 async function publishLive(obj){
   const ls=readyLinks(); if(!ls.length||!topic) return;
-  let body; try{ body=await encryptObj(Object.assign({rm:roomFP,from:me.id,name:me.name},obj)); }catch(e){ return; }
+  let body; try{ body=await encryptObj(Object.assign({rm:roomFP,from:me.id,name:me.name},lookStamp(),obj)); }catch(e){ return; }
   ls.forEach(l=>linkSend(l,topic,body,{qos:0},null,"mid"));
 }
 /* leaving: the record is pre-encrypted, because an await never completes in
@@ -2466,6 +2519,7 @@ function wake(){
   if(anyLink()){ publishLive({t:"ping"}); publishPresence(); }
   boxPoll(); boxFlush();
   if(!document.hidden&&!veiled){ mySeen=Math.max(mySeen,myGot); publishReceipts(); }
+  if(nudgeIds.size&&!nudgeTrail) sendNudge();          // a push that could not go out while we were offline
 }
 
 
@@ -2505,7 +2559,7 @@ async function onPacket(l,c,t,payload){
   if(t.lastIndexOf(topic+"/rc/",0)===0){ if(m.t==="rc") onReceipt(m); return; }
   if(t.lastIndexOf(topic+"/pr/",0)===0){
     if(m.t!=="pr"||!m.from) return;
-    touchDev(m.from,m.name,m.on?"pr-on":"pr-off",Number(m.at)||0);
+    touchDev(m.from,m.name,m.on?"pr-on":"pr-off",Number(m.at)||0,m);
     return;
   }
   if(t.lastIndexOf(topic+"/mb/",0)===0){
@@ -2520,9 +2574,9 @@ async function onPacket(l,c,t,payload){
   /* live, never stored */
   if(!m.from||m.from===me.id) return;
   if(m.t==="msg"){ touchDev(m.from,m.name,"live"); ingest(m,"legacy"); return; }   // an old-version phone
-  if(m.t==="typing"){ touchDev(m.from,m.name,"live"); if(!samePerson(m.name)) showPeerTyping(m.name); return; }
+  if(m.t==="typing"){ touchDev(m.from,m.name,"live",0,m); if(!samePerson(m.name)) showPeerTyping(m.name); return; }
   if(m.t==="bye"||m.t==="leave"){ touchDev(m.from,m.name,"pr-off"); return; }
-  touchDev(m.from,m.name,"live");                      // ping / here / join / anything else
+  touchDev(m.from,m.name,"live",0,m);                  // ping / here / join / anything else
 }
 
 /* ---------------------------------------------------------------------------
@@ -2543,27 +2597,52 @@ function onArrival(r){
 }
 /* A message left while they are away: tell their phone (never the content). */
 const nudgeWait=new Map();         // message id -> timer
+const nudgeIds=new Set();          // messages a push is due for and has not gone out yet
+let nudgeTrail=null, nudgeStreak=0;
 function nudgeIfAway(r){
-  const p=otherPerson();
-  if(!p||!p.online){ sendNudge(); return; }
-  /* They look online - but a phone put in a pocket keeps looking online for a
-     while, and Android cannot show an in-page notification. If they have not
-     actually SEEN it within the grace period, push anyway. */
-  if(!r||nudgeWait.has(r.id)) return;
-  nudgeWait.set(r.id,setTimeout(()=>{ nudgeWait.delete(r.id); if(unseen(r.id)) sendNudge(); },NUDGE_GRACE));
+  if(!r) return;
+  /* nobody has the room on screen - pocketed phone, background tab, offline,
+     or not here at all: push now. Also when WE have just gone to the
+     background mid-send: a timer started now might not run again for ages. */
+  if(document.hidden||theirAttention()==="away"){ sendNudge(r.id); return; }
+  /* the room is open in front of them (or an older version cannot tell us):
+     give it a moment to show the message itself, push only if still unseen */
+  if(nudgeWait.has(r.id)) return;
+  nudgeWait.set(r.id,setTimeout(()=>{ nudgeWait.delete(r.id); if(unseen(r.id)) sendNudge(r.id); },NUDGE_GRACE));
 }
 function unseen(id){ const x=msgs.get(id); return !!x&&!x.del&&tickState(x)!=="seen"; }
-function sendNudge(){
-  if(Date.now()-lastNudge<NUDGE_EVERY) return;
-  lastNudge=Date.now();
-  ntfyPing(me.name+" sent you a new message", me.name+" in the room "+roomLabel);
+function nudgeGap(){ return nudgeStreak?Math.min(NUDGE_GAP_MAX,NUDGE_GAP_MIN*Math.pow(2,nudgeStreak-1)):0; }
+function sendNudge(id){
+  if(id) nudgeIds.add(id);
+  if(!nudgeIds.size) return;
+  const wait=lastNudge+nudgeGap()-Date.now();
+  if(wait>0){
+    /* too soon after the last push: not dropped - one push when the gap is up */
+    if(!nudgeTrail) nudgeTrail=setTimeout(()=>{ nudgeTrail=null; pushNudge(); },wait);
+    return;
+  }
+  pushNudge();
 }
-/* we are leaving or going to the background: a pending check would never run */
+async function pushNudge(){
+  clearTimeout(nudgeTrail); nudgeTrail=null;
+  for(const id of [...nudgeIds]) if(!unseen(id)) nudgeIds.delete(id);
+  if(!nudgeIds.size) return;
+  const ids=[...nudgeIds]; nudgeIds.clear();
+  lastNudge=Date.now(); nudgeStreak++;
+  const n=ids.length;
+  const ok=await ntfyPing(me.name+(n>1?" sent you "+n+" new messages":" sent you a new message"), me.name+" in the room "+roomLabel);
+  if(!ok){
+    /* no network, or ntfy busy: still owed - goes out the moment we are back */
+    ids.forEach(id=>nudgeIds.add(id));
+    lastNudge=0; nudgeStreak=Math.max(0,nudgeStreak-1);
+  }
+}
+/* we are leaving or going to the background: a timer may never fire again,
+   so whatever is waiting goes now */
 function flushNudges(){
-  let any=false;
-  nudgeWait.forEach((t,id)=>{ clearTimeout(t); if(unseen(id)) any=true; });
+  nudgeWait.forEach((t,id)=>{ clearTimeout(t); if(unseen(id)) nudgeIds.add(id); });
   nudgeWait.clear();
-  if(any) sendNudge();
+  if(nudgeIds.size) pushNudge();
 }
 
 /* ---------------------------------------------------------------------------
@@ -2815,6 +2894,7 @@ async function start(){
 
   setInterval(()=>{ if(anyLink()) publishLive({t:"ping"}); },HEARTBEAT);
   setInterval(()=>{ if(anyLink()) publishPresence(); },PR_RESTAMP);
+  setInterval(sayLooking,1500);          // catches Hide / unhide, which change what is on screen without a page event
   setInterval(paintStatus,5000);
   setInterval(purgeOld,30*60*1000);
 }
@@ -2990,13 +3070,17 @@ function hidePeerTyping(){
    --------------------------------------------------------------------------- */
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function linkify(s){return s.replace(/https?:\/\/[^\s]+/g,u=>`<a href="${u}" target="_blank" rel="noopener">${u}</a>`);}
-/* one to three emoji on their own arrive big */
-const EMOJI_RE=/^(?:\p{Extended_Pictographic}(?:️|‍\p{Extended_Pictographic}|\p{Emoji_Modifier})*\s*){1,3}$/u;
+/* one to three emoji on their own arrive big - any emoji: a picture with its
+   skin tone, joined sequences (families, couples), country flags, keycaps
+   like 1️⃣ and the England / Scotland / Wales flags */
+const EMO_ONE="(?:\\p{Regional_Indicator}{2}|[0-9#*]\\uFE0F?\\u20E3|\\p{Extended_Pictographic}(?:\\uFE0F|\\p{Emoji_Modifier}|[\\u{E0020}-\\u{E007E}]+\\u{E007F}|\\u200D\\p{Extended_Pictographic})*)";
+let EMOJI_RE=null, EMOJI_ONE_RE=null;
+try{ EMOJI_RE=new RegExp("^(?:"+EMO_ONE+"\\s*){1,3}$","u"); EMOJI_ONE_RE=new RegExp(EMO_ONE,"gu"); }catch(e){}
 function textHTML(t){
   const s=String(t||"");
   try{
-    if(s.length<=40&&EMOJI_RE.test(s.trim())){
-      const parts=[...s.trim().matchAll(/\p{Extended_Pictographic}(?:️|‍\p{Extended_Pictographic}|\p{Emoji_Modifier})*/gu)].map(x=>x[0]);
+    if(EMOJI_RE&&s.length<=64&&EMOJI_RE.test(s.trim())){
+      const parts=[...s.trim().matchAll(EMOJI_ONE_RE)].map(x=>x[0]);
       const cls=parts.length===2?" two":parts.length===3?" three":"";
       return '<span class="jumbo'+cls+'">'+parts.map(e=>'<span class="emo-nat">'+e+"</span>").join("")+"</span>";
     }
@@ -3422,36 +3506,214 @@ function onTyping(){
   if(now-lastTypingSent>1400&&$("input").value.trim()){ lastTypingSent=now; publishLive({t:"typing"}); }
 }
 
-/* emoji: the phone keyboard already has every one; this is for laptops */
-const EMOJI=[
-  ["Smileys","😀 grin smile|😃 smile happy|😄 laugh happy|😁 grin beam|😆 laugh|😅 sweat laugh|😂 joy tears laugh|🤣 rofl laugh|😊 blush smile|🙂 slight smile|😉 wink|😍 heart eyes love|🥰 love hearts|😘 kiss|😗 kiss|😋 yum|😛 tongue|😜 wink tongue|🤪 crazy|🤗 hug|🤭 giggle oops|🤫 shh quiet|🤔 think|😐 neutral|😑 meh|😶 silent|🙄 eye roll|😏 smirk|😴 sleep|😪 sleepy|😌 relieved|🥺 pleading puppy|😢 cry sad|😭 sob cry|😤 huff|😠 angry|😡 rage angry|🤯 mind blown|😳 flushed|🥵 hot|🥶 cold|😱 scream|😨 fear|😰 anxious|😥 sad relieved|🤤 drool|😇 angel halo|🤓 nerd|😎 cool sunglasses|🥳 party|😬 grimace|🙃 upside down|🫠 melt|🫶 heart hands"],
-  ["Love","❤️ heart love red|🧡 orange heart|💛 yellow heart|💚 green heart|💙 blue heart|💜 purple heart|🖤 black heart|🤍 white heart|💕 two hearts|💞 hearts|💓 beating heart|💗 growing heart|💖 sparkle heart|💘 cupid arrow|💝 gift heart|❣️ heart exclamation|💔 broken heart|💋 kiss lips|🌹 rose|💐 bouquet flowers"],
-  ["Hands","👍 thumbs up yes|👎 thumbs down no|👌 ok|✌️ peace|🤞 fingers crossed|🤟 love you|🤙 call me|👋 wave hi bye|👏 clap|🙌 raise hands|🙏 pray please thanks|🤝 handshake|💪 strong|👀 eyes look|🫡 salute|🤌 pinched"],
-  ["Things","🔥 fire lit|✨ sparkles|⭐ star|🌙 moon night|☀️ sun|🌈 rainbow|🎉 party tada|🎂 cake birthday|🎁 gift|☕ coffee|🍕 pizza|🍫 chocolate|🍦 ice cream|🍿 popcorn|🎶 music|📞 call phone|📍 pin location|⏰ alarm time|💯 hundred|✅ check done|❌ cross no|❓ question|❗ exclamation|💤 sleep zzz|🏠 home|🚗 car|✈️ plane travel|📚 books study|💻 laptop work"]
+/* ---------------------------------------------------------------------------
+   EMOJI PICKER - every emoji in Unicode (Emoji 18.0): the nine standard
+   categories, Unicode's own names and search keywords (CLDR), skin tones and
+   the ones you used last. The list is parked as plain text at the very end of
+   the page (#emojisrc), so it costs nothing until the panel is first opened.
+   An emoji newer than this device's emoji font would only show as an empty
+   box, so the picker asks the font once which Emoji version it reaches and
+   leaves newer ones out (and country flags, where the device has none).
+   --------------------------------------------------------------------------- */
+const EMO_RECENT_KEY="sl.emo.recent", EMO_TONE_KEY="sl.emo.tone";
+const EMO_RECENT_MAX=36, EMO_SEARCH_MAX=400;
+const EMO_SKIN=["","\u{1F3FB}","\u{1F3FC}","\u{1F3FD}","\u{1F3FE}","\u{1F3FF}"];
+const EMO_SKIN_NAME=["Default","Light","Medium-light","Medium","Medium-dark","Dark"];
+/* one emoji per Emoji version, newest first, as [version's place in the list
+   0.6 0.7 1 2 3 4 5 11 12 12.1 13 13.1 14 15 15.1 16 17 18, emoji]. Five of
+   them are new single characters; the other three are joined sequences, which
+   an older font draws as two pictures side by side. */
+const EMO_TESTS=[
+  [17,"\u{1FAEB}"],                    // 18   cracking face
+  [16,"\u{1FAEA}"],                    // 17   distorted face
+  [15,"\u{1FAE9}"],                    // 16   face with bags under eyes
+  [14,"\u{1F642}‍↔️"],  // 15.1 head shaking horizontally
+  [13,"\u{1FAE8}"],                    // 15   shaking face
+  [12,"\u{1FAE0}"],                    // 14   melting face
+  [11,"\u{1F62E}‍\u{1F4A8}"],     // 13.1 face exhaling
+  [10,"\u{1F972}"],                    // 13   smiling face with tear
+  [9,"\u{1F9D1}‍\u{1F9B0}"],      // 12.1 person: red hair
+  [8,"\u{1F971}"],                     // 12   yawning face
+  [7,"\u{1F970}"]                      // 11   smiling face with hearts
 ];
-let emojiBuilt=false;
+let emo=null, emoBuilt=false, emoCat=0, emoMax=99, emoFlagsOK=true, emoTone=0, emoRetry=null;
+
+function emoFold(s){
+  s=String(s||"").toLowerCase();
+  try{ s=s.normalize("NFD").replace(/[̀-ͯ]/g,""); }catch(e){}
+  return s.replace(/’/g,"'");
+}
+function emoBare(s){ return String(s).replace(/[️\u{1F3FB}-\u{1F3FF}]/gu,""); }
+/* one line per category: "Name<TAB>item|item|..."; an item is
+   "<emoji> <code> <name>~<keywords>". The code's letter is the Emoji version
+   (capital = takes a skin tone), a digit is the second person to tone in a
+   two-person emoji, and "^x" the version its skin tones arrived in. */
+function emoLoad(){
+  if(emo) return emo;
+  const src=document.getElementById("emojisrc");
+  const txt=src?src.textContent:"";
+  if(!txt||txt.indexOf("\t")<0) return null;           // the end of the page has not arrived yet
+  const cats=[], all=[];
+  txt.split("\n").forEach(line=>{
+    const tab=line.indexOf("\t"); if(tab<1) return;
+    const list=[];
+    line.slice(tab+1).split("|").forEach(it=>{
+      const a=it.indexOf(" "), b=it.indexOf(" ",a+1); if(a<1||b<0) return;
+      const code=it.slice(a+1,b), rest=it.slice(b+1), tl=rest.indexOf("~");
+      const c0=code.charCodeAt(0), toned=c0<97;
+      const x={e:it.slice(0,a), v:c0-(toned?65:97), l:tl<0?rest:rest.slice(0,tl)};
+      if(toned){
+        x.t=[0];
+        const d=code.charCodeAt(1); if(d>=48&&d<=57) x.t.push(d-48);
+        const h=code.indexOf("^"); x.tv=h>0?code.charCodeAt(h+1)-97:x.v;
+      }
+      const cp=x.e.codePointAt(0);
+      x.f=(cp>=0x1F1E6&&cp<=0x1F1FF)||/[\u{E0020}-\u{E007F}]/u.test(x.e)?1:0;   // country and region flags
+      x.lf=emoFold(x.l);
+      x.s=x.lf+" "+emoFold(tl<0?"":rest.slice(tl+1));
+      list.push(x); all.push(x);
+    });
+    if(list.length) cats.push({name:line.slice(0,tab),list});
+  });
+  if(!all.length) return null;
+  const by=new Map(); all.forEach(x=>by.set(emoBare(x.e),x));
+  emo={cats,all,by};
+  return emo;
+}
+/* Which Emoji version can this device draw? A colour emoji looks the same
+   drawn in black ink and in white ink, and is one picture wide. A missing one
+   takes the ink colour (an empty box) or falls apart into its pieces. */
+function emoScan(){
+  let max=-1, flags=true;
+  try{
+    const cv=document.createElement("canvas"); cv.width=cv.height=1;
+    const g=cv.getContext("2d",{willReadFrequently:true});
+    if(!g) throw 0;
+    const fam=getComputedStyle($("emoGrid")).fontFamily||"sans-serif";
+    const px=(ch,ink)=>{
+      g.setTransform(1,0,0,1,0,0); g.clearRect(0,0,1,1);
+      g.font="100px "+fam; g.textBaseline="top"; g.fillStyle=ink;
+      g.setTransform(.01,0,0,.01,0,0); g.fillText(ch,0,0);
+      return g.getImageData(0,0,1,1).data;
+    };
+    const width=ch=>{ g.setTransform(1,0,0,1,0,0); g.font="100px "+fam; return g.measureText(ch).width||0; };
+    const w1=width("\u{1F600}");
+    const draws=ch=>{
+      const a=px(ch,"#000"), b=px(ch,"#fff");
+      for(let i=0;i<4;i++) if(Math.abs(a[i]-b[i])>8) return false;
+      if(!a[3]||a[0]+a[1]+a[2]<30) return false;
+      return !(w1>0)||width(ch)<w1*1.5;
+    };
+    for(const [v,ch] of EMO_TESTS) if(draws(ch)){ max=v; break; }
+    flags=draws("\u{1F1EE}\u{1F1F3}");
+  }catch(e){ max=-1; }
+  /* nothing drew at all: the test itself does not work in this browser, so
+     nothing is hidden */
+  emoMax=max<0?99:max;
+  emoFlagsOK=max<0?true:flags;
+}
+function emoShown(x){ return x.v<=emoMax&&(emoFlagsOK||!x.f); }
+/* the skin tone goes right after the person (and after the second person in
+   a couple); a variation selector straight after it is no longer needed */
+function emoToned(x,tone){
+  if(!tone||!x.t||x.tv>emoMax) return x.e;
+  const mod=EMO_SKIN[tone];
+  let out="", n=0;
+  for(const c of x.e){
+    if(c==="️"){ if(!out.endsWith(mod)) out+=c; continue; }
+    out+=c;
+    if(x.t.indexOf(n)>=0) out+=mod;
+    n++;
+  }
+  return out;
+}
+function emoRecent(){
+  try{
+    const a=JSON.parse(localStorage.getItem(EMO_RECENT_KEY)||"[]");
+    return Array.isArray(a)?a.filter(s=>typeof s==="string"&&s&&s.length<=40).slice(0,EMO_RECENT_MAX):[];
+  }catch(e){ return []; }
+}
+function emoRemember(s){
+  try{
+    const a=emoRecent().filter(x=>x!==s); a.unshift(s);
+    localStorage.setItem(EMO_RECENT_KEY,JSON.stringify(a.slice(0,EMO_RECENT_MAX)));
+  }catch(e){}
+}
+function emoTitle(l){ return l?l.charAt(0).toUpperCase()+l.slice(1):""; }
+function paintTone(){
+  const b=$("emoTone"); if(b){ b.textContent="✋"+EMO_SKIN[emoTone]; b.title="Skin tone: "+EMO_SKIN_NAME[emoTone].toLowerCase(); }
+  const row=$("emoTones"); if(row) [...row.children].forEach((c,i)=>c.classList.toggle("on",i===emoTone));
+}
 function buildEmoji(){
-  if(emojiBuilt) return; emojiBuilt=true;
-  const cats=$("emoCats");
-  EMOJI.forEach(([nm],i)=>{
-    const b=document.createElement("button"); b.textContent=nm; if(i===0) b.classList.add("on");
-    b.addEventListener("click",()=>{ $("emoQ").value=""; [...cats.children].forEach(x=>x.classList.toggle("on",x===b)); paintEmoji(i); });
+  if(emoBuilt) return true;
+  if(!emoLoad()) return false;
+  emoBuilt=true;
+  emoScan();
+  try{ emoTone=Math.max(0,Math.min(5,parseInt(localStorage.getItem(EMO_TONE_KEY)||"0",10)||0)); }catch(e){ emoTone=0; }
+  const cats=$("emoCats"); cats.innerHTML="";
+  [{name:"Recent",i:-1}].concat(emo.cats.map((c,i)=>({name:c.name,i}))).forEach(c=>{
+    const b=document.createElement("button"); b.textContent=c.name; b.dataset.cat=String(c.i);
+    b.addEventListener("click",()=>{ $("emoQ").value=""; emoCat=c.i; $("emoTones").hidden=true; paintEmoji(); $("emoGrid").scrollTop=0; });
     cats.appendChild(b);
   });
-  paintEmoji(0);
-}
-function paintEmoji(cat){
-  const q=normName($("emoQ").value);
-  const g=$("emoGrid"); g.innerHTML="";
-  const pool=[];
-  EMOJI.forEach(([,list],i)=>{ if(q||i===(typeof cat==="number"?cat:0)) list.split("|").forEach(x=>pool.push(x)); });
-  pool.filter(x=>!q||x.indexOf(q)>=0).forEach(x=>{
-    const ch=x.split(" ")[0];
-    const b=document.createElement("button"); b.textContent=ch; b.title=x.slice(ch.length+1);
-    b.addEventListener("click",()=>insertAtCursor(ch));
-    g.appendChild(b);
+  /* a mouse wheel scrolls the tab row sideways when it does not all fit */
+  cats.addEventListener("wheel",e=>{
+    if(cats.scrollWidth<=cats.clientWidth||Math.abs(e.deltaY)<=Math.abs(e.deltaX)) return;
+    cats.scrollLeft+=e.deltaY; e.preventDefault();
+  },{passive:false});
+  const row=$("emoTones"); row.innerHTML="";
+  EMO_SKIN.forEach((m,i)=>{
+    const b=document.createElement("button"); b.textContent="✋"+m; b.title=EMO_SKIN_NAME[i]+" skin tone";
+    b.addEventListener("click",()=>{
+      emoTone=i; try{ localStorage.setItem(EMO_TONE_KEY,String(i)); }catch(e){}
+      row.hidden=true; paintTone(); paintEmoji();
+    });
+    row.appendChild(b);
   });
-  if(!g.children.length) g.innerHTML='<div class="ep-msg">No match</div>';
+  $("emoTone").addEventListener("click",()=>{ row.hidden=!row.hidden; });
+  /* one listener for the whole grid instead of one per emoji */
+  $("emoGrid").addEventListener("click",e=>{
+    const b=e.target.closest&&e.target.closest("button[data-e]");
+    if(b){ insertAtCursor(b.dataset.e); emoRemember(b.dataset.e); }
+  });
+  emoCat=emoRecent().length?-1:0;
+  paintTone();
+  return true;
+}
+function paintEmoji(){
+  const g=$("emoGrid");
+  if(!buildEmoji()){
+    g.innerHTML='<div class="ep-msg">Loading emoji…</div>';
+    clearTimeout(emoRetry);
+    emoRetry=setTimeout(()=>{ if($("emopanel").classList.contains("show")) paintEmoji(); },700);
+    return;
+  }
+  const q=emoFold($("emoQ").value).trim().replace(/\s+/g," ");
+  [...$("emoCats").children].forEach(b=>b.classList.toggle("on",!q&&Number(b.dataset.cat)===emoCat));
+  let list;
+  if(q){
+    const terms=q.split(" "), hits=[];
+    for(const x of emo.all) if(emoShown(x)&&terms.every(t=>x.s.indexOf(t)>=0)) hits.push(x);
+    /* names that start with what was typed first, then names with a word that
+       starts with it, then keyword matches - each in the usual emoji order */
+    const rank=x=>x.lf.lastIndexOf(q,0)===0?0:(" "+x.lf).indexOf(" "+terms[0])>=0?1:2;
+    list=hits.map((x,i)=>[rank(x),i,x]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]).map(a=>a[2]);
+  }else if(emoCat<0){
+    list=emoRecent().map(s=>({e:s,l:(emo.by.get(emoBare(s))||{}).l||"",as:1}));
+  }else{
+    list=(emo.cats[emoCat]||emo.cats[0]).list.filter(emoShown);
+  }
+  /* built as one string: a few hundred buttons in a single step is several
+     times quicker than one element at a time on a slow phone */
+  const n=Math.min(list.length,EMO_SEARCH_MAX);
+  let h="";
+  for(let i=0;i<n;i++){
+    const x=list[i], ch=escapeHtml(x.as?x.e:emoToned(x,emoTone));
+    h+='<button data-e="'+ch+'" title="'+escapeHtml(emoTitle(x.l))+'">'+ch+"</button>";
+  }
+  if(!n) h='<div class="ep-msg">'+(q?"No match":"The emoji you use will show up here")+"</div>";
+  else if(list.length>n) h+='<div class="ep-msg">Keep typing to narrow it down</div>';
+  g.innerHTML=h;
 }
 function insertAtCursor(s){
   const t=$("input"); const a=t.selectionStart??t.value.length, b=t.selectionEnd??t.value.length;
@@ -3459,33 +3721,60 @@ function insertAtCursor(s){
   t.selectionStart=t.selectionEnd=a+s.length;
   t.focus(); autosize(); toggleSend();
 }
-function toggleEmoji(){ const p=$("emopanel"); if(p.classList.contains("show")) closeEmoji(); else { buildEmoji(); p.classList.add("show"); } }
-function closeEmoji(){ $("emopanel").classList.remove("show"); }
+function toggleEmoji(){
+  const p=$("emopanel");
+  if(p.classList.contains("show")){ closeEmoji(); return; }
+  const first=!emoBuilt;
+  p.classList.add("show");
+  /* the Recent tab is redrawn each time, so it holds what was just used */
+  if(first||(emoCat<0&&!$("emoQ").value.trim())) paintEmoji();
+}
+function closeEmoji(){ $("emopanel").classList.remove("show"); const r=$("emoTones"); if(r) r.hidden=true; }
 
 /* ---------------------------------------------------------------------------
    NOTIFICATIONS, INVITES
    --------------------------------------------------------------------------- */
+/* Resolves true once ntfy has the push (or has answered in a way asking again
+   will not change), false when it is still owed: offline, or ntfy busy. */
 function ntfyPing(text,title){
-  if(!NTFY.topic) return;
-  if(navigator.onLine===false) return;      // nothing to gain, do not hold a socket open
+  if(!NTFY.topic) return Promise.resolve(true);
+  if(navigator.onLine===false) return Promise.resolve(false);   // owed: sent when we are back online
   /* Title, priority, tags and the tap-to-open link go in the URL, not in headers.
      Custom headers make the browser send a CORS pre-flight first, and a request
      that needs a pre-flight cannot use keepalive - so a push sent while the page
-     was closing was dropped. A plain text POST with query options needs neither. */
+     was closing was dropped. A plain text POST with query options needs neither.
+     priority=high is what makes ntfy hand it to Android as a high-priority push
+     that wakes a sleeping phone. */
   const q="?title="+encodeURIComponent(title||"DuoNode")+"&priority=high&tags=green_circle"+
           "&click="+encodeURIComponent(location.origin+location.pathname);
   const url="https://ntfy.sh/"+encodeURIComponent(NTFY.topic)+q;
   const body=String(text).slice(0,200);
-  try{
-    const ac=("AbortController" in window)?new AbortController():null;
-    if(ac) setTimeout(()=>{ try{ ac.abort(); }catch(e){} },8000);
-    fetch(url,{method:"POST",body,keepalive:true,signal:ac?ac.signal:undefined}).catch(()=>{
-      /* last resort while unloading: a beacon is always a simple request */
-      try{ navigator.sendBeacon&&navigator.sendBeacon(url,body); }catch(e){}
-    });
-  }catch(e){
-    try{ navigator.sendBeacon&&navigator.sendBeacon(url,body); }catch(e2){}
-  }
+  return new Promise(done=>{
+    let tries=0;
+    const again=()=>{
+      /* the page is going away and cannot wait for a retry: hand it to the browser */
+      if(document.hidden){ try{ if(navigator.sendBeacon&&navigator.sendBeacon(url,body)){ done(true); return; } }catch(e){} }
+      if(tries>=3||navigator.onLine===false){ done(false); return; }
+      setTimeout(attempt,tries===1?3000:10000);
+    };
+    const attempt=()=>{
+      tries++;
+      const ac=("AbortController" in window)?new AbortController():null;
+      const kill=ac?setTimeout(()=>{ try{ ac.abort(); }catch(e){} },8000):0;
+      let p;
+      try{ p=fetch(url,{method:"POST",body,keepalive:true,signal:ac?ac.signal:undefined}); }
+      catch(e){ clearTimeout(kill); again(); return; }
+      p.then(res=>{
+        clearTimeout(kill);
+        if(res.ok){ done(true); return; }
+        /* 429: ntfy is pacing this network for a moment; 5xx: ntfy hiccup - a
+           failed push used to be lost without a word */
+        if(res.status===429||res.status>=500){ again(); return; }
+        done(true);
+      },()=>{ clearTimeout(kill); again(); });
+    };
+    attempt();
+  });
 }
 function inviteLink(room,secret){
   return location.origin+location.pathname+"#r="+encodeURIComponent(room)+"&k="+encodeURIComponent(secret);
@@ -3821,7 +4110,7 @@ $("input").addEventListener("focus",()=>{ [60,180,340,600].forEach(t=>setTimeout
 
 document.addEventListener("visibilitychange",()=>{
   if(document.visibilityState==="visible") wake();
-  else { bgSince=Date.now(); flushNudges(); }
+  else { bgSince=Date.now(); flushNudges(); sayLooking(); }
 });
 window.addEventListener("focus",wake);
 window.addEventListener("pageshow",wake);
@@ -4288,6 +4577,20 @@ if(!roomOpen) chromeColor(true);       // the theme code above set the browser b
     }
   }, true);
 })();
+</script>
+<!-- Every emoji in Unicode (Emoji 18.0, names and keywords from Unicode CLDR,
+     via emojibase-data, MIT). Parked here as plain text like the relay library:
+     the parser skips over it and the emoji panel reads it the first time it opens. -->
+<script type="text/plain" id="emojisrc">
+Smileys	😀 c grinning face~cheerful cheery happy laugh nice smile smiling teeth|😃 a grinning face with big eyes~awesome happy mouth open smile smiling teeth yay|😄 a grinning face with smiling eyes~happy laugh lol mouth open smile|😁 a beaming face with smiling eyes~grin grinning happy nice smile teeth|😆 a grinning squinting face~closed eyes haha hahaha happy laugh lol mouth open rofl smile smiling|😅 a grinning face with sweat~cold dejected excited mouth nervous open smile smiling stress stressed laugh|🤣 e rolling on the floor laughing~crying face funny haha happy hehe hilarious joy lmao lol rofl roflmao tear|😂 a face with tears of joy~crying feels funny haha happy hehe hilarious laugh lmao lol rofl roflmao|🙂 c slightly smiling face~happy smile|🙃 c upside-down face~hehe smile|🫠 m melting face~disappear dissolve embarrassed haha heat hot liquid lol sarcasm sarcastic|🫫 r cracking face~breaking crumbling masking resilience reveal tension transformation|😉 a winking face~flirt heartbreaker sexy slide tease winks|😊 a smiling face with smiling eyes~blush glad satisfied smile|😇 c smiling face with halo~angel angelic angels blessed fairy fairytale fantasy happy innocent peaceful smile spirit tale|🥰 h smiling face with hearts~3 adore crush ily love romance smile you|😍 a smiling face with heart-eyes~143 bae feels hearts ily kisses love romance romantic smile xoxo|🤩 g star-struck~excited eyes face grinning smile starry-eyed wow|😘 a face blowing a kiss~adorbs bae flirt heart ily love lover miss muah romantic smooch xoxo you|😗 c kissing face~143 date dating flirt ily love smooch smooches xoxo you|☺️ a smiling face~happy outlined relaxed smile|😚 a kissing face with closed eyes~143 bae blush date dating flirt ily kisses smooches xoxo|😙 c kissing face with smiling eyes~143 closed date dating flirt ily kisses love night smile|🥲 k smiling face with tear~glad grateful happy joy pain proud relieved smile smiley touched|😋 a face savoring food~delicious eat full hungry smile smiling tasty um yum yummy|😛 c face with tongue~awesome cool nice party stuck-out sweet|😜 a winking face with tongue~crazy epic eye funny joke loopy nutty party stuck-out wacky weirdo yolo|🤪 g zany face~crazy eye eyes goofy large small|😝 a squinting face with tongue~closed eye eyes gross horrible omg stuck-out taste whatever yolo|🤑 c money-mouth face~paid|🤗 c smiling face with open hands~hug hugging|🤭 g face with hand over mouth~giggle giggling oops realization secret shock sudden surprise whoops|🫢 m face with open eyes and hand over mouth~amazement awe disbelief embarrass gasp omg quiet scared shock surprise|🫣 m face with peeking eye~captivated embarrass hide hiding peep scared shy stare|🤫 g shushing face~quiet shh|🤔 c thinking face~chin consider hmm ponder pondering wondering|🫡 m saluting face~ok good luck ma’am respect salute sir troops yes|🤐 c zipper-mouth face~keep quiet secret shut|🤨 g face with raised eyebrow~disapproval disbelief distrust emoji hmm mild skeptic skeptical skepticism surprise what|😐 b neutral face~awkward blank deadpan expressionless fine jealous meh oh shade straight unamused unhappy unimpressed whatever|😑 c expressionless face~awkward dead fine inexpressive jealous meh not oh omg straight uh unhappy unimpressed whatever|😶 c face without mouth~awkward blank expressionless mouthless mute quiet secret silence silent speechless|🫥 m dotted line face~depressed disappear hidden hide introvert invisible meh whatever wtv|😶‍🌫️ l face in clouds~absentminded fog head|😏 a smirking face~boss dapper flirt homie kidding leer shade slick sly smug snicker suave suspicious swag|😒 a unamused face~... bored fine jealous jel jelly pissed smh ugh uhh unhappy weird whatever|🙄 c face with rolling eyes~eyeroll shade ugh whatever|😬 c grimacing face~awk awkward dentist grimace grinning smile smiling|😮‍💨 l face exhaling~blow blowing exhale exhausted gasp groan relief sigh smiley smoke whisper whistle|🤥 e lying face~liar lie pinocchio|🫨 n shaking face~crazy daze earthquake omg panic shock surprise vibrate whoa wow|🙂‍↔️ o head shaking horizontally~no shake|🙂‍↕️ o head shaking vertically~nod yes|😌 a relieved face~calm peace relief zen|😔 a pensive face~awful bored dejected died disappointed losing lost sad sucks|😪 a sleepy face~crying good night sad sleeping tired|🤤 e drooling face|😴 c sleeping face~bed bedtime good goodnight nap night tired whatever yawn zzz|🫩 p face with bags under eyes~bored exhausted fatigued late sleepy tired weary|😷 a face with medical mask~cold dentist dermatologist doctor dr germs medicine sick|🤒 c face with thermometer~ill sick|🤕 c face with head-bandage~hurt injury ouch|🤢 e nauseated face~gross nasty sick vomit|🤮 g face vomiting~barf ew gross puke sick spew throw up|🤧 e sneezing face~fever flu gesundheit sick sneeze|🥵 h hot face~dying feverish heat panting red-faced stroke sweating tongue|🥶 h cold face~blue blue-faced freezing frostbite icicles subzero teeth|🥴 h woozy face~dizzy drunk eyes intoxicated mouth tipsy uneven wavy|😵 a face with crossed-out eyes~dead dizzy feels knocked sick tired|😵‍💫 l face with spiral eyes~confused dizzy hypnotized omg smiley trouble whoa woah woozy|🤯 g exploding head~blown explode mind mindblown no shocked way|🤠 e cowboy hat face~cowgirl|🥳 h partying face~bday birthday celebrate celebration excited happy hat hooray horn|🥸 k disguised face~eyebrow glasses incognito moustache mustache nose person spy tache tash|😎 c smiling face with sunglasses~awesome beach bright bro chilling cool rad relaxed shades slay smile style swag win|🤓 c nerd face~brainy clever expert geek gifted glasses intelligent smart|🧐 g face with monocle~classy fancy rich stuffy wealthy|😕 c confused face~befuddled confusing dunno frown hm meh not sad sorry sure|🫤 m face with diagonal mouth~confused confusion disappointed doubt doubtful frustrated frustration meh skeptical unsure whatever wtv|😟 c worried face~anxious butterflies nerves nervous sad stress stressed surprised worry|🙁 c slightly frowning face~sad|☹️ b frowning face~sad|😮 c face with open mouth~believe forgot omg shocked surprised sympathy unbelievable unreal whoa wow you|😯 c hushed face~epic omg stunned surprised whoa woah|😲 a astonished face~cost no omg shocked totally way|😳 a flushed face~amazed awkward crazy dazed dead disbelief embarrassed geez heat hot impressed jeez what wow|🫪 q distorted face~anxiety bloated panic shocked surprised vulnerable|🥺 h pleading face~begging big eyes mercy not please pretty puppy sad why|🥹 m face holding back tears~admiration aww cry embarrassed feelings grateful gratitude joy please proud resist sad|😦 c frowning face with open mouth~caught guard scared scary surprise what wow|😧 c anguished face~forgot scared scary stressed surprise unhappy what wow|😨 a fearful face~afraid anxious blame scared worried|😰 a anxious face with sweat~blue cold eek mouth nervous open rushed scared yikes|😥 a sad but relieved face~anxious call close complicated disappointed not sweat time whew|😢 a crying face~awful feels miss sad tear triste unhappy|😭 a loudly crying face~bawling sad sob tear tears unhappy|😱 a face screaming in fear~epic fearful munch scared screamer shocked surprised woah|😖 a confounded face~annoyed confused cringe distraught feels frustrated mad sad|😣 a persevering face~concentrate concentration focus headache persevere|😞 a disappointed face~awful blame dejected fail losing sad unhappy|😓 a downcast face with sweat~close cold feels headache nervous sad scared yikes|😩 a weary face~crying fail feels hungry mad nooo sad sleepy tired unhappy|😫 a tired face~cost feels nap sad sneeze|🥱 i yawning face~bedtime bored goodnight nap night sleep sleepy tired whatever zzz|😤 a face with steam from nose~anger angry feels fume fuming furious fury mad triumph unhappy won huff|😡 a enraged face~anger angry feels mad maddening pouting red shade unhappy upset|😠 a angry face~anger blame feels frustrated mad maddening rage shade unhappy upset|🤬 g face with symbols on mouth~censor cursing cussing mad pissed swearing|😈 c smiling face with horns~demon devil evil fairy fairytale fantasy purple shade smile tale|👿 a angry face with horns~demon devil evil fairy fairytale fantasy imp mischievous purple shade tale|💀 a skull~body dead death face fairy fairytale i’m lmao monster tale yolo|☠️ c skull and crossbones~dead death face monster|💩 a pile of poo~bs comic doo dung face fml monster poop smelly smh stink stinks stinky turd|🤡 e clown face|👹 a ogre~creature devil face fairy fairytale fantasy mask monster scary tale|👺 a goblin~angry creature face fairy fairytale fantasy mask mean monster tale|👻 a ghost~boo creature excited face fairy fairytale fantasy halloween haunting monster scary silly tale|👽 a alien~creature extraterrestrial face fairy fairytale fantasy monster space tale ufo|👾 a alien monster~creature extraterrestrial face fairy fairytale fantasy game gamer games pixelated space tale ufo|🤖 c robot~face monster|😺 a grinning cat~animal face mouth open smile smiling|😸 a grinning cat with smiling eyes~animal face smile|😹 a cat with tears of joy~animal face laugh laughing lol|😻 a smiling cat with heart-eyes~animal face love smile|😼 a cat with wry smile~animal face ironic|😽 a kissing cat~animal closed eye eyes face|🙀 a weary cat~animal face oh surprised|😿 a crying cat~animal face sad tear|😾 a pouting cat~animal face|🙈 a see-no-evil monkey~embarrassed face forbidden forgot gesture hide omg prohibited scared secret smh watch|🙉 a hear-no-evil monkey~animal ears face forbidden gesture listen not prohibited secret shh tmi|🙊 a speak-no-evil monkey~animal face forbidden gesture not oops prohibited quiet secret stealth|💌 a love letter~heart mail romance valentine|💘 a heart with arrow~143 adorbs cupid date emotion ily love romance valentine|💝 a heart with ribbon~143 anniversary emotion ily kisses valentine xoxo gift|💖 a sparkling heart~143 emotion excited good ily kisses morning night sparkle xoxo|💗 a growing heart~143 emotion excited heartpulse ily kisses muah nervous pulse xoxo|💓 a beating heart~143 cardio emotion heartbeat ily love pulsating pulse|💞 a revolving hearts~143 adorbs anniversary emotion|💕 a two hearts~143 anniversary date dating emotion ily kisses love loving xoxo|💟 a heart decoration~143 emotion hearth purple white|❣️ c heart exclamation~bang heavy mark punctuation|💔 a broken heart~break crushed emotion heartbroken lonely sad|❤️‍🔥 l heart on fire~burn love lust sacred|❤️‍🩹 l mending heart~healthier improving recovering recuperating well|❤️ a red heart~emotion love|🩷 n pink heart~143 adorable cute emotion ily like love special sweet|🧡 g orange heart~143|💛 a yellow heart~143 cardiac emotion ily love|💚 a green heart~143 emotion ily love romantic|💙 a blue heart~143 emotion ily love romance|🩵 n light blue heart~143 cute cyan emotion ily like love sky special teal|💜 a purple heart~143 bestest emotion ily love|🤎 i brown heart~143|🖤 e black heart~evil wicked|🩶 n grey heart~143 emotion gray ily love silver slate special|🤍 i white heart~143|💋 a kiss mark~dating emotion heart kissing lips romance sexy|💯 a hundred points~100 true a+ agree clearly definitely faithful fleek full keep perfect score truth yup|💢 a anger symbol~angry comic mad upset|🫯 q fight cloud~argument brawl debate disagreement ruckus wrestle|💥 a collision~bomb boom collide comic explode|💫 a dizzy~comic shining shooting star stars|💦 a sweat droplets~comic drip drops splashing squirt water wet work workout|💨 a dashing away~cloud comic fart fast go gone gotta running smoke|🕳️ b hole|💬 a speech balloon~bubble comic dialog message sms talk text typing|👁️‍🗨️ d eye in speech bubble~balloon witness|🗨️ d left speech bubble~balloon dialog|🗯️ b right anger bubble~angry balloon mad|💭 c thought balloon~bubble cartoon cloud comic daydream decisions dream idea invent invention realize think thoughts wonder|💤 a ZZZ~comic good goodnight night sleep sleeping sleepy tired
+People	👋 A waving hand~bye cya g2g greetings gtg hello hey hi later outtie ttfn ttyl wave yo you|🤚 E raised back of hand~backhand|🖐️ B hand with fingers splayed~raised stop|✋ A raised hand~5 five high stop|🖖 C vulcan salute~finger hand hands|🫱 M rightwards hand~handshake hold reach shake|🫲 M leftwards hand~handshake hold reach shake|🫳 M palm down hand~dismiss drop dropped pick shoo up|🫴 M palm up hand~beckon catch come hold know lift me offer tell|🫷 N leftwards pushing hand~block five halt high hold pause refuse slap stop wait|🫸 N rightwards pushing hand~block five halt high hold pause refuse slap stop wait|👌 A OK hand~awesome bet dope fleek fosho got gotcha legit okay pinch rad sure sweet three|🤌 K pinched fingers~gesture hand hold huh interrogation patience relax sarcastic ugh what zip|🤏 I pinching hand~amount bit fingers little small sort|✌️ A victory hand~peace|🤞 E crossed fingers~hand luck|🫰 M hand with index finger and thumb crossed~<3 expensive heart love money snap|🤟 G love-you gesture~ily fingers hand three|🤘 C sign of the horns~finger hand rock-on|🤙 E call me hand~shaka hang loose|👈 A backhand index pointing left~finger|👉 A backhand index pointing right~finger|👆 A backhand index pointing up~finger|🖕 C middle finger~hand|👇 A backhand index pointing down~finger|☝️ A index pointing up~finger hand this|🫵 M index pointing at the viewer~finger hand poke you|👍 A thumbs up~+1 good hand like yes|👎 A thumbs down~-1 bad dislike good hand no nope|🫹 R leftwards thumb sign~grip neutral point that this|🫺 R rightwards thumb sign~grip neutral point that this|✊ A raised fist~clenched hand punch solidarity|👊 A oncoming fist~absolutely agree boom bro bruh bump clenched correct hand knuckle pound punch rock ttyl|🤛 E left-facing fist~leftwards|🤜 E right-facing fist~rightwards|👏 A clapping hands~applause approval awesome congrats congratulations excited good great homie job nice prayed well yay|🙌 A raising hands~celebration gesture hooray praise raised|🫶 M heart hands~<3 love you|👐 A open hands~hug jazz swerve|🤲 G palms up together~cupped dua hands pray prayer wish|🤝 E^m handshake~agreement deal meeting|🙏 A folded hands~appreciate ask beg blessed bow cmon five gesture high please pray thanks thx|✍️ B writing hand~write|💅 A nail polish~bored care cosmetics done makeup manicure whatever|🤳 E selfie~camera phone|💪 A flexed biceps~arm beast bench bodybuilder bro curls gains gym jacked muscle press ripped strong weightlift|🦾 i mechanical arm~accessibility prosthetic|🦿 i mechanical leg~accessibility prosthetic|🦵 H leg~bent foot kick knee limb|🦶 H foot~ankle feet kick stomp|👂 A ear~body ears hear hearing listen listening sound|🦻 I ear with hearing aid~accessibility hard|👃 A nose~body noses nosey odor smell smells|🧠 g brain~intelligent smart|🫀 k anatomical heart~beat cardiology heartbeat organ pulse real red|🫁 k lungs~breath breathe exhalation inhalation organ respiration|🦷 h tooth~dentist pearly teeth white|🦴 h bone~bones dog skeleton wishbone|👀 a eyes~body face googly look looking omg peep see seeing|👁️ b eye~1 body one|👅 a tongue~body lick slurp|👄 a mouth~beauty body kiss kissing lips lipstick|🫦 m biting lip~anxious bite fear flirt flirting kiss lipstick nervous sexy uncomfortable worried worry|👶 A baby~babies children goo infant newborn pregnant young|🧒 G child~bright-eyed grandchild kid young younger|👦 A boy~bright-eyed child grandson kid son young younger|👧 A girl~virgo bright-eyed child daughter granddaughter kid young younger zodiac|🧑 G person~adult|👱 A person: blond hair~blond-haired human|👨 A man~adult bro|🧔 G person: beard~bearded whiskers|🧔‍♂️ L man: beard~bearded whiskers|🧔‍♀️ L woman: beard~bearded whiskers|👨‍🦰 H man: red hair~adult bro|👨‍🦱 H man: curly hair~adult bro|👨‍🦳 H man: white hair~adult bro|👨‍🦲 H man: bald~adult bro|👩 A woman~adult lady|👩‍🦰 H woman: red hair~adult lady|🧑‍🦰 J person: red hair~adult|👩‍🦱 H woman: curly hair~adult lady|🧑‍🦱 J person: curly hair~adult|👩‍🦳 H woman: white hair~adult lady|🧑‍🦳 J person: white hair~adult|👩‍🦲 H woman: bald~adult lady|🧑‍🦲 J person: bald~adult|👱‍♀️ F woman: blond hair~blond-haired blonde|👱‍♂️ F man: blond hair~blond-haired|🧓 G older person~adult elderly grandparent wise|👴 A old man~adult bald elderly gramps grandfather grandpa wise|👵 A old woman~adult elderly grandma grandmother granny lady wise|🙍 A person frowning~annoyed disappointed disgruntled disturbed frustrated gesture irritated upset|🙍‍♂️ F man frowning~annoyed disappointed disgruntled disturbed frustrated gesture irritated upset|🙍‍♀️ F woman frowning~annoyed disappointed disgruntled disturbed frustrated gesture irritated upset|🙎 A person pouting~disappointed downtrodden frown grimace scowl sulk upset whine|🙎‍♂️ F man pouting~disappointed downtrodden frown grimace scowl sulk upset whine|🙎‍♀️ F woman pouting~disappointed downtrodden frown grimace scowl sulk upset whine|🙅 A person gesturing NO~forbidden gesture hand not prohibit|🙅‍♂️ F man gesturing NO~forbidden gesture hand not prohibit|🙅‍♀️ F woman gesturing NO~forbidden gesture hand not prohibit|🙆 A person gesturing OK~exercise gesture hand omg|🙆‍♂️ F man gesturing OK~exercise gesture hand omg|🙆‍♀️ F woman gesturing OK~exercise gesture hand omg|💁 A person tipping hand~fetch flick flip gossip sarcasm sarcastic sassy seriously whatever|💁‍♂️ F man tipping hand~fetch flick flip gossip sarcasm sarcastic sassy seriously whatever|💁‍♀️ F woman tipping hand~fetch flick flip gossip sarcasm sarcastic sassy seriously whatever|🙋 A person raising hand~gesture here know me pick question raise|🙋‍♂️ F man raising hand~gesture here know me pick question raise|🙋‍♀️ F woman raising hand~gesture here know me pick question raise|🧏 I deaf person~accessibility ear gesture hear|🧏‍♂️ I deaf man~accessibility ear gesture hear|🧏‍♀️ I deaf woman~accessibility ear gesture hear|🙇 A person bowing~apology ask beg favor forgive gesture meditate meditation pity regret sorry|🙇‍♂️ F man bowing~apology ask beg favor forgive gesture meditate meditation pity regret sorry|🙇‍♀️ F woman bowing~apology ask beg favor forgive gesture meditate meditation pity regret sorry|🤦 E person facepalming~again bewilder disbelief exasperation no not oh omg shock smh|🤦‍♂️ F man facepalming~again bewilder disbelief exasperation no not oh omg shock smh|🤦‍♀️ F woman facepalming~again bewilder disbelief exasperation no not oh omg shock smh|🤷 E person shrugging~doubt dunno guess idk ignorance indifference knows maybe whatever who|🤷‍♂️ F man shrugging~doubt dunno guess idk ignorance indifference knows maybe whatever who|🤷‍♀️ F woman shrugging~doubt dunno guess idk ignorance indifference knows maybe whatever who|🧑‍⚕️ J health worker~doctor healthcare nurse therapist|👨‍⚕️ F man health worker~doctor healthcare nurse therapist|👩‍⚕️ F woman health worker~doctor healthcare nurse therapist|🧑‍🎓 J student~graduate|👨‍🎓 F man student~graduate|👩‍🎓 F woman student~graduate|🧑‍🏫 J teacher~instructor lecturer professor|👨‍🏫 F man teacher~instructor lecturer professor|👩‍🏫 F woman teacher~instructor lecturer professor|🧑‍⚖️ J judge~justice law scales|👨‍⚖️ F man judge~justice law scales|👩‍⚖️ F woman judge~justice law scales|🧑‍🌾 J farmer~gardener rancher|👨‍🌾 F man farmer~gardener rancher|👩‍🌾 F woman farmer~gardener rancher|🧑‍🍳 J cook~chef|👨‍🍳 F man cook~chef|👩‍🍳 F woman cook~chef|🧑‍🔧 J mechanic~electrician plumber tradesperson|👨‍🔧 F man mechanic~electrician plumber tradesperson|👩‍🔧 F woman mechanic~electrician plumber tradesperson|🧑‍🏭 J factory worker~assembly industrial|👨‍🏭 F man factory worker~assembly industrial|👩‍🏭 F woman factory worker~assembly industrial|🧑‍💼 J office worker~architect business manager white-collar|👨‍💼 F man office worker~architect business manager white-collar|👩‍💼 F woman office worker~architect business manager white-collar|🧑‍🔬 J scientist~biologist chemist engineer mathematician physicist|👨‍🔬 F man scientist~biologist chemist engineer mathematician physicist|👩‍🔬 F woman scientist~biologist chemist engineer mathematician physicist|🧑‍💻 J technologist~coder computer developer inventor software|👨‍💻 F man technologist~coder computer developer inventor software|👩‍💻 F woman technologist~coder computer developer inventor software|🧑‍🎤 J singer~actor entertainer rock rockstar star|👨‍🎤 F man singer~actor entertainer rock rockstar star|👩‍🎤 F woman singer~actor entertainer rock rockstar star|🧑‍🎨 J artist~palette|👨‍🎨 F man artist~palette|👩‍🎨 F woman artist~palette|🧑‍✈️ J pilot~plane|👨‍✈️ F man pilot~plane|👩‍✈️ F woman pilot~plane|🧑‍🚀 J astronaut~rocket space|👨‍🚀 F man astronaut~rocket space|👩‍🚀 F woman astronaut~rocket space|🧑‍🚒 J firefighter~firetruck|👨‍🚒 F man firefighter~firetruck|👩‍🚒 F woman firefighter~firetruck|👮 A police officer~apprehend arrest citation cop law over pulled undercover|👮‍♂️ F man police officer~apprehend arrest citation cop law over pulled undercover|👮‍♀️ F woman police officer~apprehend arrest citation cop law over pulled undercover|🕵️ B detective~sleuth spy|🕵️‍♂️ F man detective~sleuth spy|🕵️‍♀️ F woman detective~sleuth spy|💂 A guard~buckingham helmet london palace|💂‍♂️ F man guard~buckingham helmet london palace|💂‍♀️ F woman guard~buckingham helmet london palace|🥷 K ninja~assassin fight fighter hidden person secret skills sly soldier stealth war|👷 A construction worker~build fix hardhat hat man person rebuild remodel repair|👷‍♂️ F man construction worker~build fix hardhat hat rebuild remodel repair|👷‍♀️ F woman construction worker~build fix hardhat hat rebuild remodel repair|🫅 M person with crown~monarch noble regal royal royalty|🤴 E prince~crown fairy fairytale fantasy king royal royalty tale|👸 A princess~crown fairy fairytale fantasy queen royal royalty tale|👳 A person wearing turban|👳‍♂️ F man wearing turban|👳‍♀️ F woman wearing turban|👲 A person with skullcap~chinese gua guapi hat mao pi|🧕 G woman with headscarf~bandana hijab kerchief mantilla tichel|🤵 E person in tuxedo~formal wedding|🤵‍♂️ K man in tuxedo~formal groom wedding|🤵‍♀️ K woman in tuxedo~formal wedding|👰 A person with veil~wedding|👰‍♂️ K man with veil~wedding|👰‍♀️ K woman with veil~bride wedding|🤰 E pregnant woman|🫃 M pregnant man~belly bloated full overeat|🫄 M pregnant person~belly bloated full overeat stuffed|🤱 G breast-feeding~baby mom mother nursing woman|👩‍🍼 K woman feeding baby~mom mother nanny newborn nursing|👨‍🍼 K man feeding baby~dad father nanny newborn nursing|🧑‍🍼 K person feeding baby~nanny newborn nursing parent|👼 A baby angel~church face fairy fairytale fantasy tale|🎅 A Santa Claus~christmas celebration fairy fantasy father holiday merry tale xmas|🤶 E Mrs. Claus~christmas celebration fairy fantasy holiday merry mother santa tale xmas|🧑‍🎄 K Mx Claus~christmas celebration fairy fantasy holiday merry santa tale xmas|🦸 H superhero~good superpower|🦸‍♂️ H man superhero~good superpower|🦸‍♀️ H woman superhero~good heroine superpower|🦹 H supervillain~bad criminal evil superpower|🦹‍♂️ H man supervillain~bad criminal evil superpower|🦹‍♀️ H woman supervillain~bad criminal evil superpower|🧙 G mage~fantasy magic play sorcerer sorceress sorcery spell summon witch wizard|🧙‍♂️ G man mage~fantasy magic play sorcerer sorceress sorcery spell summon witch wizard|🧙‍♀️ G woman mage~fantasy magic play sorcerer sorceress sorcery spell summon witch wizard|🧚 G fairy~fairytale fantasy myth person pixie tale wings|🧚‍♂️ G man fairy~oberon puck fairytale fantasy myth person pixie tale wings|🧚‍♀️ G woman fairy~titania fairytale fantasy myth person pixie tale wings|🧛 G vampire~dracula blood fangs halloween scary supernatural teeth undead|🧛‍♂️ G man vampire~blood fangs halloween scary supernatural teeth undead|🧛‍♀️ G woman vampire~blood fangs halloween scary supernatural teeth undead|🧜 G merperson~creature fairytale folklore ocean sea siren trident|🧜‍♂️ G merman~neptune poseidon triton creature fairytale folklore ocean sea siren trident|🧜‍♀️ G mermaid~creature fairytale folklore merwoman ocean sea siren trident|🧝 G elf~elves enchantment fantasy folklore magic magical myth|🧝‍♂️ G man elf~elves enchantment fantasy folklore magic magical myth|🧝‍♀️ G woman elf~elves enchantment fantasy folklore magic magical myth|🧞 g genie~djinn fantasy jinn lamp myth rub wishes|🧞‍♂️ g man genie~djinn fantasy jinn lamp myth rub wishes|🧞‍♀️ g woman genie~djinn fantasy jinn lamp myth rub wishes|🧟 g zombie~apocalypse dead halloween horror scary undead walking|🧟‍♂️ g man zombie~apocalypse dead halloween horror scary undead walking|🧟‍♀️ g woman zombie~apocalypse dead halloween horror scary undead walking|🧌 m troll~fairy fantasy monster tale trolling|🫈 q hairy creature~bigfoot cryptid forest giant sasquatch woodwose yeti|💆 A person getting massage~face headache relax relaxing salon soothe spa tension therapy treatment|💆‍♂️ F man getting massage~face headache relax relaxing salon soothe spa tension therapy treatment|💆‍♀️ F woman getting massage~face headache relax relaxing salon soothe spa tension therapy treatment|💇 A person getting haircut~barber beauty chop cosmetology groom parlor shears style|💇‍♂️ F man getting haircut~barber beauty chop cosmetology groom parlor person shears style|💇‍♀️ F woman getting haircut~barber beauty chop cosmetology groom parlor person shears style|🚶 A person walking~amble gait hike man pace pedestrian stride stroll|🚶‍♂️ F man walking~amble gait hike pace pedestrian stride stroll|🚶‍♀️ F woman walking~amble gait hike pace pedestrian stride stroll|🚶‍➡️ O person walking: facing right~amble gait hike man pace pedestrian stride stroll|🚶‍♀️‍➡️ O woman walking: facing right~amble gait hike pace pedestrian stride stroll|🚶‍♂️‍➡️ O man walking: facing right~amble gait hike pace pedestrian stride stroll|🧍 I person standing|🧍‍♂️ I man standing|🧍‍♀️ I woman standing|🧎 I person kneeling~knees|🧎‍♂️ I man kneeling~knees|🧎‍♀️ I woman kneeling~knees|🧎‍➡️ O person kneeling: facing right~knees|🧎‍♀️‍➡️ O woman kneeling: facing right~knees|🧎‍♂️‍➡️ O man kneeling: facing right~knees|🧑‍🦯 J person with white cane~accessibility blind probing|🧑‍🦯‍➡️ O person with white cane: facing right~accessibility blind probing|👨‍🦯 I man with white cane~accessibility blind probing|👨‍🦯‍➡️ O man with white cane: facing right~accessibility blind probing|👩‍🦯 I woman with white cane~accessibility blind probing|👩‍🦯‍➡️ O woman with white cane: facing right~accessibility blind probing|🧑‍🦼 J person in motorized wheelchair~accessibility|🧑‍🦼‍➡️ O person in motorized wheelchair: facing right~accessibility|👨‍🦼 I man in motorized wheelchair~accessibility|👨‍🦼‍➡️ O man in motorized wheelchair: facing right~accessibility|👩‍🦼 I woman in motorized wheelchair~accessibility|👩‍🦼‍➡️ O woman in motorized wheelchair: facing right~accessibility|🧑‍🦽 J person in manual wheelchair~accessibility|🧑‍🦽‍➡️ O person in manual wheelchair: facing right~accessibility|👨‍🦽 I man in manual wheelchair~accessibility|👨‍🦽‍➡️ O man in manual wheelchair: facing right~accessibility|👩‍🦽 I woman in manual wheelchair~accessibility|👩‍🦽‍➡️ O woman in manual wheelchair: facing right~accessibility|🏃 A person running~fast hurry marathon move quick race racing rush speed|🏃‍♂️ F man running~fast hurry marathon move quick race racing rush speed|🏃‍♀️ F woman running~fast hurry marathon move quick race racing rush speed|🏃‍➡️ O person running: facing right~fast hurry marathon move quick race racing rush speed|🏃‍♀️‍➡️ O woman running: facing right~fast hurry marathon move quick race racing rush speed|🏃‍♂️‍➡️ O man running: facing right~fast hurry marathon move quick race racing rush speed|🧑‍🩰 Q ballet dancer|💃 A woman dancing~dance dancer elegant festive flair flamenco groove let’s salsa tango|🕺 E man dancing~dance dancer elegant festive flair flamenco groove let’s salsa tango|🕴️ B person in suit levitating~business|👯 A^q people with bunny ears~bestie bff counterpart dancer double identical pair party partying soulmate twin twinsies|👯‍♂️ F^q men with bunny ears~bestie bff counterpart dancer double identical pair party partying people soulmate twin twinsies|👯‍♀️ F^q women with bunny ears~bestie bff counterpart dancer double identical pair party partying people soulmate twin twinsies|🧖 G person in steamy room~day luxurious pamper relax sauna spa steambath unwind|🧖‍♂️ G man in steamy room~day luxurious pamper relax sauna spa steambath unwind|🧖‍♀️ G woman in steamy room~day luxurious pamper relax sauna spa steambath unwind|🧗 G person climbing~climber mountain rock scale up|🧗‍♂️ G man climbing~climber mountain rock scale up|🧗‍♀️ G woman climbing~climber mountain rock scale up|🤺 e person fencing~fencer sword|🏇 C horse racing~jockey racehorse riding sport|⛷️ b skier~snow|🏂 A snowboarder~ski sport|🏌️ B person golfing~ball birdie caddy driving green pga putt range tee|🏌️‍♂️ F man golfing~ball birdie caddy driving green pga putt range tee|🏌️‍♀️ F woman golfing~ball birdie caddy driving green pga putt range tee|🏄 A person surfing~beach ocean sport surfer swell waves|🏄‍♂️ F man surfing~beach ocean sport surfer swell waves|🏄‍♀️ F woman surfing~beach ocean person sport surfer swell waves|🚣 C person rowing boat~canoe cruise fishing lake oar paddle raft river rowboat|🚣‍♂️ F man rowing boat~canoe cruise fishing lake oar paddle raft river rowboat|🚣‍♀️ F woman rowing boat~canoe cruise fishing lake oar paddle raft river rowboat|🏊 A person swimming~freestyle sport swimmer triathlon|🏊‍♂️ F man swimming~freestyle sport swimmer triathlon|🏊‍♀️ F woman swimming~freestyle sport swimmer triathlon|⛹️ B person bouncing ball~athletic basketball championship dribble net player throw|⛹️‍♂️ F man bouncing ball~athletic basketball championship dribble net player throw|⛹️‍♀️ F woman bouncing ball~athletic basketball championship dribble net player throw|🏋️ B person lifting weights~barbell bodybuilder deadlift lifter powerlifting weightlifter workout|🏋️‍♂️ F man lifting weights~barbell bodybuilder deadlift lifter powerlifting weightlifter workout|🏋️‍♀️ F woman lifting weights~barbell bodybuilder deadlift lifter powerlifting weightlifter workout|🚴 C person biking~bicycle bicyclist bike cycle cyclist riding sport|🚴‍♂️ F man biking~bicycle bicyclist bike cycle cyclist riding sport|🚴‍♀️ F woman biking~bicycle bicyclist bike cycle cyclist riding sport|🚵 C person mountain biking~bicycle bicyclist bike cycle cyclist riding sport|🚵‍♂️ F man mountain biking~bicycle bicyclist bike cycle cyclist riding sport|🚵‍♀️ F woman mountain biking~bicycle bicyclist bike cycle cyclist riding sport|🤸 E person cartwheeling~active excited flip gymnastics happy somersault|🤸‍♂️ F man cartwheeling~active excited flip gymnastics happy somersault|🤸‍♀️ F woman cartwheeling~active excited flip gymnastics happy somersault|🤼 E^q people wrestling~combat duel grapple ring tournament wrestle|🤼‍♂️ F^q men wrestling~combat duel grapple ring tournament wrestle|🤼‍♀️ F^q women wrestling~combat duel grapple ring tournament wrestle|🤽 E person playing water polo~sport swimming waterpolo|🤽‍♂️ F man playing water polo~sport swimming waterpolo|🤽‍♀️ F woman playing water polo~sport swimming waterpolo|🤾 E person playing handball~athletics catch chuck hurl lob pitch sport throw toss|🤾‍♂️ F man playing handball~athletics catch chuck hurl lob pitch sport throw toss|🤾‍♀️ F woman playing handball~athletics catch chuck hurl lob pitch sport throw toss|🤹 E person juggling~act balance balancing handle juggle manage multitask skill|🤹‍♂️ F man juggling~act balance balancing handle juggle manage multitask skill|🤹‍♀️ F woman juggling~act balance balancing handle juggle manage multitask skill|🧘 G person in lotus position~cross legged legs meditation peace relax serenity yoga yogi zen|🧘‍♂️ G man in lotus position~cross legged legs meditation peace relax serenity yoga yogi zen|🧘‍♀️ G woman in lotus position~cross legged legs meditation peace relax serenity yoga yogi zen|🛀 A person taking bath~bathtub tub|🛌 C person in bed~bedtime good goodnight hotel nap night sleep tired zzz|🧑‍🤝‍🧑 I4 people holding hands~bae bestie bff couple dating flirt friends twins|👭 C^i women holding hands~bae bestie bff couple dating flirt friends girls sisters twins|👫 A^i woman and man holding hands~bae bestie bff couple dating flirt friends twins|👬 C^i men holding hands~bae bestie bff boys brothers couple dating flirt friends twins|💏 A^l kiss~anniversary babe bae couple date dating heart love mwah person romance together xoxo|👩‍❤️‍💋‍👨 D6^l kiss: woman, man~anniversary babe bae couple date dating heart love mwah person romance together xoxo|👨‍❤️‍💋‍👨 D6^l kiss: man, man~anniversary babe bae couple date dating heart love mwah person romance together xoxo|👩‍❤️‍💋‍👩 D6^l kiss: woman, woman~anniversary babe bae couple date dating heart love mwah person romance together xoxo|💑 A^l couple with heart~anniversary babe bae dating kiss love person relationship romance together you|👩‍❤️‍👨 D4^l couple with heart: woman, man~anniversary babe bae dating kiss love person relationship romance together you|👨‍❤️‍👨 D4^l couple with heart: man, man~anniversary babe bae dating kiss love person relationship romance together you|👩‍❤️‍👩 D4^l couple with heart: woman, woman~anniversary babe bae dating kiss love person relationship romance together you|👨‍👩‍👦 d family: man, woman, boy~child|👨‍👩‍👧 d family: man, woman, girl~child|👨‍👩‍👧‍👦 d family: man, woman, girl, boy~child|👨‍👩‍👦‍👦 d family: man, woman, boy, boy~child|👨‍👩‍👧‍👧 d family: man, woman, girl, girl~child|👨‍👨‍👦 d family: man, man, boy~child|👨‍👨‍👧 d family: man, man, girl~child|👨‍👨‍👧‍👦 d family: man, man, girl, boy~child|👨‍👨‍👦‍👦 d family: man, man, boy, boy~child|👨‍👨‍👧‍👧 d family: man, man, girl, girl~child|👩‍👩‍👦 d family: woman, woman, boy~child|👩‍👩‍👧 d family: woman, woman, girl~child|👩‍👩‍👧‍👦 d family: woman, woman, girl, boy~child|👩‍👩‍👦‍👦 d family: woman, woman, boy, boy~child|👩‍👩‍👧‍👧 d family: woman, woman, girl, girl~child|👨‍👦 f family: man, boy~child|👨‍👦‍👦 f family: man, boy, boy~child|👨‍👧 f family: man, girl~child|👨‍👧‍👦 f family: man, girl, boy~child|👨‍👧‍👧 f family: man, girl, girl~child|👩‍👦 f family: woman, boy~child|👩‍👦‍👦 f family: woman, boy, boy~child|👩‍👧 f family: woman, girl~child|👩‍👧‍👦 f family: woman, girl, boy~child|👩‍👧‍👧 f family: woman, girl, girl~child|🗣️ b speaking head~face silhouette|👤 a bust in silhouette~mysterious shadow|👥 c busts in silhouette~bff everyone friend friends people|🫂 k people hugging~comfort embrace farewell friendship goodbye hello love thanks|👪 a family~child|🧑‍🧑‍🧒 o family: adult, adult, child|🧑‍🧑‍🧒‍🧒 o family: adult, adult, child, child|🧑‍🧒 o family: adult, child|🧑‍🧒‍🧒 o family: adult, child, child|👣 a footprints~barefoot clothing omw walk|🫆 p fingerprint~clue crime detective forensics identity mystery safety trace
+Nature	🐵 a monkey face~animal banana|🐒 a monkey~animal banana|🦍 e gorilla~animal|🦧 i orangutan~animal ape monkey|🐶 a dog face~adorbs animal pet puppies puppy|🐕 b dog~animal animals dogs pet|🦮 i guide dog~accessibility animal blind|🐕‍🦺 i service dog~accessibility animal assistance|🐩 a poodle~animal dog fluffy|🐺 a wolf~animal face|🦊 e fox~animal face|🦝 h raccoon~animal curious sly|🐱 a cat face~animal kitten kitty pet|🐈 b cat~animal animals cats kitten pet|🐈‍⬛ k black cat~animal feline halloween meow unlucky|🦁 c lion~leo alpha animal face mane order rawr roar safari strong zodiac|🐯 a tiger face~animal big cat predator|🐅 c tiger~animal big cat predator zoo|🐆 c leopard~animal big cat predator zoo|🐴 a horse face~animal dressage equine farm horses|🫎 n moose~alces animal antlers elk mammal|🫏 n donkey~animal ass burro hinny mammal mule stubborn|🐎 a horse~animal equestrian farm racehorse racing|🦄 c unicorn~face|🦓 g zebra~animal stripe|🦌 e deer~animal|🦬 k bison~animal buffalo herd wisent|🐮 a cow face~animal farm milk moo|🐂 c ox~taurus animal animals bull farm zodiac|🐃 c water buffalo~animal zoo|🐄 c cow~animal animals farm milk moo|🐷 a pig face~animal bacon farm pork|🐖 c pig~animal bacon farm pork sow|🐗 a boar~animal pig|🐽 a pig nose~animal face farm smell snout|🐏 c ram~aries animal horns male sheep zodiac zoo|🐑 a ewe~animal baa farm female fluffy lamb sheep wool|🐐 c goat~capricorn animal farm milk zodiac|🐪 c camel~animal desert dromedary hump one|🐫 a two-hump camel~animal bactrian desert|🦙 h llama~alpaca animal guanaco vicuña wool|🦒 g giraffe~animal spots|🐘 a elephant~animal|🦣 k mammoth~animal extinction large tusk wooly|🦏 e rhinoceros~animal|🦛 h hippopotamus~animal|🐭 a mouse face~animal|🐁 c mouse~animal animals|🐀 c rat~animal|🐹 a hamster~animal face pet|🐰 a rabbit face~animal bunny pet|🐇 c rabbit~animal bunny pet|🐿️ b chipmunk~animal squirrel|🦫 k beaver~animal dam teeth|🦔 g hedgehog~animal spiny|🦇 e bat~animal vampire|🐻 a bear~animal face grizzly growl honey|🐻‍❄️ k polar bear~animal arctic white|🐨 a koala~animal australia bear down face marsupial under|🐼 a panda~animal bamboo face|🦥 i sloth~lazy slow|🦦 i otter~animal fishing playful|🦨 i skunk~animal stink|🦘 h kangaroo~animal joey jump marsupial|🦡 h badger~animal honey pester|🐾 a paw prints~feet paws|🦃 c turkey~bird gobble thanksgiving|🐔 a chicken~animal bird ornithology|🐓 c rooster~animal bird ornithology|🐣 a hatching chick~animal baby bird egg|🐤 a baby chick~animal bird ornithology|🐥 a front-facing baby chick~animal bird newborn ornithology|🐦 a bird~animal ornithology|🐧 a penguin~animal antarctica bird ornithology|🕊️ b dove~bird fly ornithology peace|🦅 e eagle~animal bird ornithology|🦆 e duck~animal bird ornithology|🦢 h swan~animal bird cygnet duckling ornithology ugly|🦉 e owl~animal bird ornithology wise|🦤 k dodo~animal bird extinction large ornithology|🪶 k feather~bird flight light plumage|🦩 i flamingo~animal bird flamboyant ornithology tropical|🦚 h peacock~animal bird colorful ornithology ostentatious peahen pretty proud|🦜 h parrot~animal bird ornithology pirate talk|🪽 n wing~angelic ascend aviation bird fly flying heavenly mythology soar|🐦‍⬛ n black bird~animal beak caw corvid crow ornithology raven rook|🪿 n goose~animal bird duck flock fowl gaggle gander geese honk ornithology silly|🐦‍🔥 o phoenix~ascend ascension emerge fantasy firebird glory immortal rebirth reincarnation reinvent renewal revival revive rise transform|🐸 a frog~animal face|🐊 c crocodile~animal zoo|🐢 a turtle~animal terrapin tortoise|🦎 e lizard~animal reptile|🐍 a snake~ophiuchus animal bearer serpent zodiac|🐲 a dragon face~animal fairy fairytale tale|🐉 c dragon~animal fairy fairytale knights tale|🦕 g sauropod~brachiosaurus brontosaurus dinosaur diplodocus|🦖 g T-Rex~tyrannosaurus dinosaur|🐳 a spouting whale~animal beach face ocean|🐋 c whale~animal beach ocean|🐬 a dolphin~animal beach flipper ocean|🫍 q orca~marine ocean whale|🦭 k seal~animal lion ocean|🐟 a fish~pisces animal dinner fishes fishing zodiac|🐠 a tropical fish~animal fishes|🐡 a blowfish~animal|🦈 e shark~animal fish|🐙 a octopus~animal creature ocean|🐚 a spiral shell~animal beach conch sea|🪸 m coral~change climate ocean reef sea|🪼 n jellyfish~animal aquarium burn invertebrate life marine ocean ouch plankton sea sting stinger tentacles|🦀 c crab~cancer zodiac|🦞 h lobster~animal bisque claws seafood|🦐 e shrimp~food shellfish small|🦑 e squid~animal food mollusk|🦪 i oyster~diving pearl|🐌 a snail~animal escargot garden nature slug|🦋 e butterfly~insect pretty|🫌 r monarch butterfly~caterpillar change fragile hope insect metamorphosis migration transformation|🐛 a bug~animal garden insect|🐜 a ant~animal garden insect|🐝 a honeybee~animal bumblebee insect nature spring|🪲 k beetle~animal bug insect|🐞 a lady beetle~animal garden insect ladybird ladybug nature|🦗 g cricket~orthoptera animal bug grasshopper insect|🪳 k cockroach~animal insect pest|🕷️ b spider~animal insect|🕸️ b spider web|🦂 c scorpion~scorpius zodiac|🦟 h mosquito~bite disease fever insect malaria pest virus|🪰 k fly~animal disease insect maggot pest rotting|🪱 k worm~animal annelid earthworm parasite|🦠 h microbe~amoeba bacteria science virus|💐 a bouquet~anniversary birthday date flower love plant romance flowers|🌸 a cherry blossom~flower plant spring springtime|💮 a white flower|🪷 m lotus~buddhism hinduism beauty calm flower peace purity serenity|🏵️ b rosette~plant|🌹 a rose~beauty elegant flower love plant red valentine|🥀 e wilted flower~dying|🌺 a hibiscus~flower plant|🌻 a sunflower~outdoors plant|🌼 a blossom~buttercup dandelion flower plant|🌷 a tulip~blossom flower growth plant|🪻 n hyacinth~bloom bluebonnet flower indigo lavender lilac lupine plant purple shrub snapdragon spring violet|🌱 a seedling~plant sapling sprout young|🪴 k potted plant~decor grow house nurturing|🌲 c evergreen tree~christmas forest pine|🌳 c deciduous tree~forest green habitat shedding|🌴 a palm tree~beach plant tropical|🌵 a cactus~desert drought nature plant|🌾 a sheaf of rice~ear grain grains plant|🌿 a herb~leaf plant|☘️ c shamrock~irish plant|🍀 a four leaf clover~4 four-leaf irish lucky plant|🍁 a maple leaf~falling|🍂 a fallen leaf~autumn falling|🍃 a leaf fluttering in wind~blow|🪹 m empty nest~branch home nesting|🪺 m nest with eggs~bird branch nesting|🍄 a mushroom~fungus toadstool|🪾 p leafless tree~bare barren branches dead drought trunk winter wood
+Food	🍇 a grapes~dionysus fruit|🍈 a melon~cantaloupe fruit|🍉 a watermelon~fruit|🍊 a tangerine~c citrus fruit nectarine orange vitamin|🍋 c lemon~citrus fruit sour|🍋‍🟩 o lime~acidity citrus cocktail fruit garnish key margarita mojito refreshing salsa sour tangy tequila tropical zest|🍌 a banana~fruit potassium|🍍 a pineapple~colada fruit pina tropical|🥭 h mango~food fruit tropical|🍎 a red apple~diet food fruit health ripe|🍏 a green apple~fruit|🍐 c pear~fruit|🍑 a peach~fruit|🍒 a cherries~berries cherry fruit red|🍓 a strawberry~fruit|🫐 k blueberries~berry bilberry blueberry food fruit|🥝 e kiwi fruit~food|🍅 a tomato~food fruit vegetable|🫒 k olive~food|🥥 g coconut~colada palm piña|🥑 e avocado~food fruit|🍆 a eggplant~aubergine vegetable|🥔 e potato~food vegetable|🥕 e carrot~food vegetable|🌽 a ear of corn~crops farm maize maze|🌶️ b hot pepper|🫑 k bell pepper~capsicum food vegetable|🥒 e cucumber~food pickle vegetable|🫝 r pickle~brine condiment cucumber ferment gherkin relish trouble|🥬 h leafy green~bok burgers cabbage choy kale lettuce salad|🥦 g broccoli~cabbage wild|🧄 i garlic~flavoring|🧅 i onion~flavoring|🥜 e peanuts~food vegetable|🫘 m beans~food kidney legume small|🌰 a chestnut~almond plant|🫚 n ginger root~beer health herb natural spice|🫛 n pea pod~beans beanstalk edamame legume soybean vegetable veggie|🍄‍🟫 o brown mushroom~food fungi fungus nature pizza portobello shiitake spore sprout toppings truffle vegetable vegetarian veggie|🫜 p root vegetable~beet food garden radish salad turnip vegetarian|🍞 a bread~carbs food grain loaf restaurant toast wheat|🥐 e croissant~bread breakfast crescent food french roll|🥖 e baguette bread~food french|🫓 k flatbread~arepa food gordita lavash naan pita|🥨 g pretzel~convoluted twisted|🥯 h bagel~bakery bread breakfast schmear|🥞 e pancakes~breakfast crêpe food hotcake|🧇 i waffle~breakfast indecisive iron|🧀 c cheese wedge|🍖 a meat on bone|🍗 a poultry leg~bone chicken drumstick hungry turkey|🥩 g cut of meat~chop lambchop porkchop red steak|🥓 e bacon~breakfast food meat|🍔 a hamburger~eat fast food hungry|🍟 a french fries~fast food|🍕 a pizza~cheese food hungry pepperoni slice|🌭 c hot dog~frankfurter hotdog sausage|🥪 g sandwich~bread|🌮 c taco~mexican|🌯 c burrito~mexican wrap|🫔 k tamale~food mexican pamonha wrapped|🥙 e stuffed flatbread~falafel food gyro kebab|🧆 i falafel~chickpea meatball|🥚 e egg~breakfast food|🍳 a cooking~breakfast easy egg fry frying over pan restaurant side sunny up|🥘 e shallow pan of food~casserole paella|🍲 a pot of food~soup stew|🫕 k fondue~cheese chocolate food melted pot ski|🥣 g bowl with spoon~breakfast cereal congee oatmeal porridge|🥗 e green salad~food|🍿 c popcorn~movie|🧈 i butter~dairy|🧂 h salt~condiment flavor mad salty shaker taste upset|🥫 g canned food|🍱 a bento box~food|🍘 a rice cracker~food|🍙 a rice ball~japanese food|🍚 a cooked rice~food|🍛 a curry rice~food|🍜 a steaming bowl~chopsticks food noodle pho ramen soup|🍝 a spaghetti~food meatballs pasta restaurant|🍠 a roasted sweet potato~food|🍢 a oden~food kebab restaurant seafood skewer stick|🍣 a sushi~food|🍤 a fried shrimp~prawn tempura|🍥 a fish cake with swirl~food pastry restaurant|🥮 h moon cake~autumn festival yuèbǐng|🍡 a dango~japanese dessert skewer stick sweet|🥟 g dumpling~empanada gyōza jiaozi pierogi potsticker|🥠 g fortune cookie~prophecy|🥡 g takeout box~chopsticks delivery food oyster pail|🍦 a soft ice cream~dessert food icecream restaurant serve sweet|🍧 a shaved ice~dessert restaurant sweet|🍨 a ice cream~dessert food restaurant sweet|🍩 a doughnut~breakfast dessert donut food sweet|🍪 a cookie~chip chocolate dessert sweet|🎂 a birthday cake~bday celebration dessert happy pastry sweet|🍰 a shortcake~dessert pastry slice sweet|🧁 h cupcake~bakery dessert sprinkles sugar sweet treat|🥧 g pie~apple filling fruit meat pastry pumpkin slice|🍫 a chocolate bar~candy dessert halloween sweet tooth|🍬 a candy~cavities dessert halloween restaurant sweet tooth wrapper|🍭 a lollipop~candy dessert food restaurant sweet|🍮 a custard~dessert pudding sweet|🍯 a honey pot~barrel bear food honeypot jar sweet|🍼 c baby bottle~babies birth born drink infant milk newborn|🥛 e glass of milk~drink|☕ a hot beverage~cafe caffeine chai coffee drink morning steaming tea|🫖 k teapot~brew drink food|🍵 a teacup without handle~beverage drink oolong|🍶 a sake~bar beverage bottle cup drink restaurant|🍾 c bottle with popping cork~bar drink|🍷 a wine glass~alcohol bar beverage booze club drink drinking drinks restaurant|🍸 a cocktail glass~alcohol bar booze club drink drinking drinks mad martini men|🍹 a tropical drink~alcohol bar booze club cocktail drinking drinks drunk mai party tai tropics|🍺 a beer mug~alcohol ale bar booze drink drinking drinks octoberfest oktoberfest pint stein summer|🍻 a clinking beer mugs~alcohol bar booze bottoms cheers drinking drinks|🥂 e clinking glasses~celebrate drink|🥃 e tumbler glass~liquor scotch shot whiskey whisky|🫗 m pouring liquid~accident drink empty glass oops spill water|🥤 g cup with straw~drink juice malt soda soft water|🧋 k bubble tea~boba food milk pearl|🧃 i beverage box~juice straw sweet|🧉 i mate~drink|🧊 i ice~cold cube iceberg|🥢 g chopsticks~hashi jeotgarak kuaizi|🍽️ b fork and knife with plate~cooking dinner eat|🍴 a fork and knife~breakfast breaky cooking cutlery delicious dinner eat feed food hungry lunch restaurant yum yummy|🥄 e spoon~eat tableware|🔪 a kitchen knife~chef cooking hocho tool weapon|🫙 m jar~condiment container empty nothing sauce store|🏺 c amphora~aquarius cooking drink jug tool weapon zodiac
+Travel	🌍 b globe showing Europe-Africa~earth world|🌎 b globe showing Americas~earth world|🌏 a globe showing Asia-Australia~earth world|🌐 c globe with meridians~earth internet web world worldwide|🗺️ b world map|🗾 a map of Japan|🧭 h compass~direction magnetic navigation orienteering|🏔️ b snow-capped mountain~cold|⛰️ b mountain|🛘 q landslide~avalanche danger disaster earthquake mountain mudslide rocks|🌋 a volcano~eruption mountain nature|🗻 a mount fuji~mountain nature|🏕️ b camping|🏖️ b beach with umbrella|🏜️ b desert|🏝️ b desert island|🏞️ b national park|🏟️ b stadium|🏛️ b classical building|🏗️ b building construction~crane|🧱 h brick~bricks clay mortar wall|🪨 k rock~boulder heavy solid stone tough|🪵 k wood~log lumber timber|🛖 k hut~home house roundhouse shelter yurt|🏘️ b houses|🏚️ b derelict house~home|🏠 a house~building country heart home ranch settle simple suburban suburbia where|🏡 a house with garden~building country heart home ranch settle simple suburban suburbia where|🏢 a office building~city cubical job|🏣 a Japanese post office~building|🏤 c post office~european building|🏥 a hospital~building doctor medicine|🏦 a bank~building|🏨 a hotel~building|🏩 a love hotel~building|🏪 a convenience store~24 building hours|🏫 a school~building|🏬 a department store~building|🏭 a factory~building|🏯 a Japanese castle~building|🏰 a castle~european building|💒 a wedding~chapel hitched nuptials romance|🗼 a Tokyo tower|🗽 a Statue of Liberty~new ny nyc york|⛪ a church~christian bless chapel cross religion|🕌 c mosque~muslim islam masjid religion|🛕 i hindu temple|🕍 c synagogue~jew jewish judaism religion temple|⛩️ b shinto shrine~religion|🕋 c kaaba~muslim hajj islam religion umrah|⛲ a fountain|⛺ a tent~camping|🌁 a foggy|🌃 a night with stars|🏙️ b cityscape|🌄 a sunrise over mountains~morning|🌅 a sunrise~morning nature|🌆 a cityscape at dusk~building evening landscape sun sunset|🌇 a sunset~building dusk|🌉 a bridge at night|♨️ a hot springs~hotsprings steaming|🎠 a carousel horse~entertainment|🛝 m playground slide~amusement park playing sliding theme|🎡 a ferris wheel~amusement park theme|🎢 a roller coaster~amusement park theme|💈 a barber pole~cut fresh haircut shave|🎪 a circus tent|🚂 c locomotive~caboose engine railway steam train trains travel|🚃 a railway car~electric train tram travel trolleybus|🚄 a high-speed train~railway shinkansen|🚅 a bullet train~high-speed nose railway shinkansen speed travel|🚆 c train~arrived choo railway|🚇 a metro~subway travel|🚈 c light rail~arrived monorail railway|🚉 a station~railway train|🚊 c tram~trolleybus|🚝 c monorail~vehicle|🚞 c mountain railway~car trip|🚋 c tram car~bus trolley trolleybus|🚌 a bus~school vehicle|🚍 b oncoming bus~cars|🚎 c trolleybus~tram|🚐 c minibus~drive van vehicle|🚑 a ambulance~emergency vehicle|🚒 a fire engine~truck|🚓 a police car~5–0 cops patrol|🚔 b oncoming police car|🚕 a taxi~cab cabbie car drive vehicle yellow|🚖 c oncoming taxi~cab cabbie cars drove hail yellow|🚗 a automobile~car driving vehicle|🚘 b oncoming automobile~car cars drove vehicle|🚙 a sport utility vehicle~car drive recreational sportutility|🛻 k pickup truck~automobile car flatbed pick-up transportation|🚚 a delivery truck~car drive vehicle|🚛 c articulated lorry~car drive move semi truck vehicle|🚜 c tractor~vehicle|🏎️ b racing car~zoom|🏍️ b motorcycle~racing|🛵 e motor scooter|🦽 i manual wheelchair~accessibility|🦼 i motorized wheelchair~accessibility|🛺 i auto rickshaw~tuk|🚲 a bicycle~bike class cycling cyclist gang ride spin spinning|🛴 e kick scooter|🛹 h skateboard~skater wheels|🛼 k roller skate~blades skates sport|🚏 a bus stop~busstop|🛣️ b motorway~highway road|🛤️ b railway track~train|🛢️ b oil drum|⛽ a fuel pump~diesel fuelpump gas gasoline station|🛞 m wheel~car circle tire turn vehicle|🚨 a police car light~alarm alert beacon emergency revolving siren|🚥 a horizontal traffic light~intersection signal stop stoplight|🚦 c vertical traffic light~drove intersection signal stop stoplight|🛑 e stop sign~octagonal|🚧 a construction~barrier|🛙 r lighthouse~beacon enlightenment guidance hope maritime navigation sea signal|⚓ a anchor~ship tool|🛟 m ring buoy~float life lifesaver preserver rescue safety save saver swim|⛵ a sailboat~resort sailing sea yacht|🛶 e canoe~boat|🚤 a speedboat~billionaire lake luxury millionaire summer travel|🛳️ b passenger ship|⛴️ b ferry~boat passenger|🛥️ b motor boat~motorboat|🚢 a ship~boat passenger travel|✈️ a airplane~aeroplane fly flying jet travel|🛩️ b small airplane~aeroplane|🛫 c airplane departure~aeroplane check-in departures|🛬 c airplane arrival~aeroplane arrivals arriving landing|🪂 i parachute~hang-glide parasail skydive|💺 a seat~chair|🚁 c helicopter~roflcopter travel vehicle|🚟 c suspension railway|🚠 c mountain cableway~gondola lift ski|🚡 c aerial tramway~cable car gondola ropeway|🛰️ b satellite~space|🚀 a rocket~launch rockets space travel|🛸 g flying saucer~ufo aliens extra terrestrial|🛎️ b bellhop bell~hotel|🧳 h luggage~bag packing roller suitcase travel|⌛ a hourglass done~sand time timer|⏳ a hourglass not done~flowing hours sand timer waiting yolo|⌚ a watch~clock time|⏰ a alarm clock~hours hrs late time waiting|⏱️ c stopwatch~clock time|⏲️ c timer clock|🕰️ b mantelpiece clock~time|🕛 a twelve o’clock~12 12:00 time|🕧 b twelve-thirty~12 12:30 30 clock time|🕐 a one o’clock~1 1:00 time|🕜 b one-thirty~1 1:30 30 clock time|🕑 a two o’clock~2 2:00 time|🕝 b two-thirty~2 2:30 30 clock time|🕒 a three o’clock~3 3:00 time|🕞 b three-thirty~3 30 3:30 clock time|🕓 a four o’clock~4 4:00 time|🕟 b four-thirty~30 4 4:30 clock time|🕔 a five o’clock~5 5:00 time|🕠 b five-thirty~30 5 5:30 clock time|🕕 a six o’clock~6 6:00 time|🕡 b six-thirty~30 6 6:30 clock|🕖 a seven o’clock~0 7 7:00|🕢 b seven-thirty~30 7 7:30 clock|🕗 a eight o’clock~8 8:00 time|🕣 b eight-thirty~30 8 8:30 clock time|🕘 a nine o’clock~9 9:00 time|🕤 b nine-thirty~30 9 9:30 clock time|🕙 a ten o’clock~0 10 10:00|🕥 b ten-thirty~10 10:30 30 clock time|🕚 a eleven o’clock~11 11:00 time|🕦 b eleven-thirty~11 11:30 30 clock time|🌑 a new moon~dark space|🌒 c waxing crescent moon~dreams space|🌓 a first quarter moon~space|🌔 a waxing gibbous moon~space|🌕 a full moon~space|🌖 c waning gibbous moon~space|🌗 c last quarter moon~space|🌘 c waning crescent moon~space|🌙 a crescent moon~ramadan space night|🌚 c new moon face~space|🌛 a first quarter moon face~space|🌜 b last quarter moon face~dreams|🌡️ b thermometer~weather|☀️ a sun~bright rays space sunny weather|🌝 c full moon face~bright|🌞 c sun with face~beach bright day heat shine sunny sunshine weather|🪐 i ringed planet~saturn saturnine|⭐ a star~astronomy medium stars white|🌟 a glowing star~glittery night shining sparkle|🌠 a shooting star~falling night space|🌌 a milky way~space|☁️ a cloud~weather|⛅ a sun behind cloud~cloudy weather|⛈️ b cloud with lightning and rain~thunder thunderstorm|🌤️ b sun behind small cloud~weather|🌥️ b sun behind large cloud~weather|🌦️ b sun behind rain cloud~weather|🌧️ b cloud with rain~weather|🌨️ b cloud with snow~cold weather|🌩️ b cloud with lightning~weather|🌪️ b tornado~cloud weather whirlwind|🌫️ b fog~cloud weather|🌬️ b wind face~blow cloud|🌀 a cyclone~dizzy hurricane twister typhoon weather|🌈 a rainbow~gay genderqueer glbt glbtq lesbian lgbt lgbtq lgbtqia nature pride queer trans transgender weather|🌂 a closed umbrella~clothing rain|☂️ b umbrella~clothing rain|☔ a umbrella with rain drops~clothing weather|⛱️ b umbrella on ground~rain sun|⚡ a high voltage~danger electric electricity lightning nature thunder thunderbolt zap|❄️ a snowflake~cold weather|☃️ b snowman~cold|⛄ a snowman without snow~cold|☄️ c comet~space|🪋 r meteor~apocalypse falling fireball gravity rock space star|🔥 a fire~af burn flame hot lit litaf tool|💧 a droplet~cold comic nature sad sweat tear water weather|🌊 a water wave~nature ocean surf surfer surfing
+Activities	🎃 a jack-o-lantern~celebration halloween pumpkin|🎄 a Christmas tree~celebration|🎆 a fireworks~boom celebration entertainment yolo|🎇 a sparkler~boom celebration fireworks|🧨 h firecracker~dynamite explosive fireworks light pop popping spark|✨ a sparkles~* magic star|🎈 a balloon~birthday celebrate celebration|🎉 a party popper~awesome birthday celebrate celebration excited hooray tada woohoo|🎊 a confetti ball~celebrate celebration party woohoo|🎋 a tanabata tree~japanese banner celebration|🎍 a pine decoration~japanese bamboo celebration plant|🎎 a Japanese dolls~celebration festival|🎏 a carp streamer~celebration|🎐 a wind chime~bell celebration|🎑 a moon viewing ceremony~celebration|🧧 h red envelope~gift good hóngbāo lai luck money see|🎀 a ribbon~celebration|🎁 a wrapped gift~birthday bow box celebration christmas present surprise|🎗️ b reminder ribbon~celebration|🎟️ b admission tickets|🎫 a ticket~admission stub|🎖️ b military medal~award celebration|🏆 a trophy~champion champs prize slay sport victory win winning|🏅 c sports medal~award gold winner|🥇 e 1st place medal~first gold|🥈 e 2nd place medal~second silver|🥉 e 3rd place medal~bronze third|⚽ a soccer ball~football futbol sport|⚾ a baseball~sport|🥎 h softball~glove sports underarm|🏀 a basketball~hoop sport|🏐 c volleyball~game|🏈 a american football~bowl sport super|🏉 c rugby football~sport|🎾 a tennis~ball racquet sport|🥏 h flying disc~ultimate|🎳 a bowling~ball game sport strike|🏏 c cricket game~ball bat|🏑 c field hockey~ball game stick|🏒 c ice hockey~game puck stick|🥍 h lacrosse~ball goal sports stick|🏓 c ping pong~ball bat game paddle pingpong table tennis|🏸 c badminton~birdie game racquet shuttlecock|🥊 e boxing glove|🥋 e martial arts uniform~judo karate taekwondo|🥅 e goal net|⛳ a flag in hole~golf sport|⛸️ b ice skate~skating|🎣 a fishing pole~entertainment sport|🤿 i diving mask~scuba snorkeling|🎽 a running shirt~athletics sash|🎿 a skis~snow sport|🛷 g sled~luge sledge sleigh snow toboggan|🥌 g curling stone~game rock|🎯 a bullseye~dart direct entertainment game hit target|🪀 i yo-yo~fluctuate toy|🪁 i kite~fly soar|🔫 a water pistol~gun handgun revolver tool weapon|🎱 a pool 8 ball~8ball billiard eight game|🔮 a crystal ball~fairy fairytale fantasy fortune future magic tale tool|🪄 k magic wand~magician witch wizard|🎮 a video game~controller entertainment|🕹️ b joystick~game video videogame|🎰 a slot machine~casino gamble gambling game slots|🎲 a game die~dice entertainment|🧩 h puzzle piece~clue interlocking jigsaw|🧸 h teddy bear~plaything plush stuffed toy|🪅 k piñata~candy celebrate celebration cinco de festive mayo party pinada pinata|🪩 m mirror ball~dance disco glitter party|🪆 k nesting dolls~babooshka baboushka babushka matryoshka russia|♠️ a spade suit~card game|♥️ a heart suit~card emotion game hearts|♦️ a diamond suit~card game|♣️ a club suit~card clubs game|♟️ h chess pawn~dupe expendable|🃏 a joker~card game wildcard|🀄 a mahjong red dragon~game|🎴 a flower playing cards~japanese game|🎭 a performing arts~actor actress entertainment mask theater theatre thespian|🖼️ b framed picture~art museum painting|🎨 a artist palette~artsy arty colorful creative entertainment museum painter painting|🧵 h thread~needle sewing spool string|🪡 k sewing needle~embroidery stitches sutures tailoring thread|🧶 h yarn~ball crochet knit|🪢 k knot~cord rope tangled tie twine twist
+Objects	👓 a glasses~clothing eye eyeglasses eyewear|🕶️ b sunglasses~dark eye eyewear|🥽 h goggles~dive eye protection scuba swimming welding|🥼 h lab coat~clothes doctor dr experiment jacket scientist white|🦺 i safety vest~emergency|👔 a necktie~clothing employed serious shirt|👕 a t-shirt~blue casual clothes clothing collar dressed shopping tshirt weekend|👖 a jeans~blue casual clothes clothing denim dressed pants shopping trousers weekend|🧣 g scarf~bundle cold neck up|🧤 g gloves~hand|🧥 g coat~brr bundle cold jacket up|🧦 g socks~stocking|👗 a dress~clothes clothing dressed fancy shopping|👘 a kimono~clothing comfortable|🥻 i sari~clothing dress|🩱 i one-piece swimsuit~bathing|🩲 i briefs~bathing one-piece suit swimsuit underwear|🩳 i shorts~bathing pants suit swimsuit underwear|👙 a bikini~bathing beach clothing pool suit swim|👚 a woman’s clothes~blouse clothing collar dress dressed lady shirt shopping|🪭 n folding hand fan~clack clap cool cooling dance flirt flutter hot shy|👛 a purse~clothes clothing coin dress fancy handbag shopping|👜 a handbag~clothes clothing dress lady purse shopping|👝 a clutch bag~clothes clothing dress handbag pouch purse|🛍️ b shopping bags~hotel|🎒 a backpack~backpacking bag bookbag education rucksack satchel school|🩴 k thong sandal~beach flip flop sandals shoe thongs zōri|👞 a man’s shoe~brown clothes clothing feet foot kick shoes shopping|👟 a running shoe~athletic clothes clothing fast kick shoes shopping sneaker tennis|🥾 h hiking boot~backpacking brown camping outdoors shoe|🥿 h flat shoe~ballet comfy flats slip-on slipper|👠 a high-heeled shoe~clothes clothing dress fashion heels shoes shopping stiletto woman|👡 a woman’s sandal~clothing shoe|🩰 i ballet shoes~dance|👢 a woman’s boot~clothes clothing dress shoe shoes shopping|🪮 n hair pick~afro comb groom|👑 a crown~clothing family king medieval queen royal royalty win|👒 a woman’s hat~clothes clothing garden hats party|🎩 a top hat~clothes clothing fancy formal magic tophat|🎓 a graduation cap~celebration clothing education hat scholar|🧢 g billed cap~baseball bent dad hat|🪖 k military helmet~army soldier war warrior|⛑️ b rescue worker’s helmet~aid cross face hat|📿 c prayer beads~clothing necklace religion|💄 a lipstick~cosmetics date makeup|💍 a ring~diamond engaged engagement married romance shiny sparkling wedding|💎 a gem stone~diamond engagement jewel money romance wedding|🔇 c muted speaker~quiet silent sound|🔈 b speaker low volume~soft sound|🔉 c speaker medium volume~sound|🔊 a speaker high volume~loud music sound|📢 a loudspeaker~address communication public sound|📣 a megaphone~cheering sound|📯 c postal horn|🔔 a bell~break church sound|🔕 c bell with slash~forbidden mute no not prohibited quiet silent sound|🎼 a musical score~note|🎵 a musical note~sound|🎶 a musical notes~sound|🎙️ b studio microphone~music|🎚️ b level slider~music|🎛️ b control knobs~music|🎤 a microphone~karaoke music sing sound|🎧 a headphone~earbud sound|📻 a radio~entertainment tbt video|🎷 a saxophone~instrument music|🎺 a trumpet~instrument music|🪊 q trombone~brass instrument jazz music sad slide|🪗 k accordion~box concertina instrument music squeeze squeezebox|🎸 a guitar~instrument music strat|🎹 a musical keyboard~instrument piano|🎻 a violin~instrument music|🪕 i banjo~music stringed|🥁 e drum~drumsticks music|🪘 k long drum~beat conga instrument rhythm|🪇 n maracas~cha dance instrument music party percussion rattle shake shaker|🪈 n flute~band fife flautist instrument marching music orchestra piccolo pipe recorder woodwind|🪉 p harp~cupid instrument love music orchestra|📱 a mobile phone~cell communication telephone|📲 a mobile phone with arrow~build call cell communication receive telephone|☎️ a telephone|📞 a telephone receiver~communication voip call|📟 a pager~communication|📠 a fax machine~communication|🔋 a battery|🪫 m low battery~drained electronic energy power|🔌 a electric plug~electricity|💻 a laptop~computer office pc personal work|🖥️ b desktop computer~monitor|🖨️ b printer~computer|⌨️ c keyboard~computer|🖱️ b computer mouse|🖲️ b trackball~computer|💽 a computer disk~minidisk optical|💾 a floppy disk~computer|💿 a optical disk~cd blu-ray computer dvd|📀 a dvd~blu-ray cd computer disk optical|🧮 h abacus~calculation calculator|🎥 a movie camera~bollywood cinema film hollywood record|🎞️ b film frames~cinema movie|📽️ b film projector~cinema movie video|🎬 a clapper board~action movie|📺 a television~tv video|📷 a camera~photo selfie snap tbt trip video|📸 c camera with flash~video|📹 a video camera~camcorder tbt|📼 a videocassette~old school tape vcr vhs|🔍 a magnifying glass tilted left~lab left-pointing science search tool|🔎 a magnifying glass tilted right~contact lab right-pointing science search tool|🕯️ b candle~light|💡 a light bulb~comic electric idea|🔦 a flashlight~electric tool torch|🏮 a red paper lantern~bar light restaurant|🪔 i diya lamp~light oil|📔 a notebook with decorative cover~decorated education school writing|📕 a closed book~education|📖 a open book~education fantasy knowledge library novels reading|📗 a green book~education fantasy library reading|📘 a blue book~education fantasy library reading|📙 a orange book~education fantasy library reading|📚 a books~education fantasy knowledge library novels reading school study|📓 a notebook|📒 a ledger~notebook|📃 a page with curl~document paper|📜 a scroll~paper|📄 a page facing up~document paper|📰 a newspaper~communication|🗞️ b rolled-up newspaper|📑 a bookmark tabs~marker|🔖 a bookmark|🏷️ b label~tag|🪙 k coin~dollar euro gold metal money rich silver treasure|💰 a money bag~bank bet billion cash cost dollar gold million moneybag paid paying pot rich win|🪎 q treasure chest~gem gold jewels loot money prize silver valuables wealth|💴 a yen banknote~bill currency money|💵 a dollar banknote~bill currency money|💶 c euro banknote~100 bill currency money rich|💷 c pound banknote~bill billion cash currency money pounds|💸 a money with wings~bank banknote bill billion cash dollar fly million note pay|💳 a credit card~bank cash charge money pay|🧾 h receipt~accounting bookkeeping evidence invoice proof|💹 a chart increasing with yen~bank currency graph growth market money rise trend upward|✉️ a envelope~e-mail email letter|📧 a e-mail~email letter|📨 a incoming envelope~delivering e-mail email letter mail receive sent|📩 a envelope with arrow~communication down e-mail email letter mail outgoing send sent|📤 a outbox tray~email letter mail sent|📥 a inbox tray~email letter mail receive zero|📦 a package~box communication delivery parcel shipping|📫 a closed mailbox with raised flag~communication postbox|📪 a closed mailbox with lowered flag~postbox|📬 b open mailbox with raised flag~postbox|📭 b open mailbox with lowered flag~postbox|📮 a postbox~mail mailbox|🗳️ b ballot box with ballot|✏️ a pencil|✒️ a black nib~pen|🖋️ b fountain pen|🖊️ b pen~ballpoint|🖌️ b paintbrush~painting|🖍️ b crayon|📝 a memo~communication media notes pencil|🪌 r eraser~correction delete drawing error mistake remove rub undo writing|💼 a briefcase~office|📁 a file folder|📂 a open file folder|🗂️ b card index dividers|📅 a calendar~date|📆 a tear-off calendar|🗒️ b spiral notepad|🗓️ b spiral calendar~pad|📇 a card index~old rolodex school|📈 a chart increasing~data graph growth right trend up upward|📉 a chart decreasing~data down downward graph negative trend|📊 a bar chart~data graph|📋 a clipboard~do list notes|📌 a pushpin~collage|📍 a round pushpin~location map|📎 a paperclip|🖇️ b linked paperclips|📏 a straight ruler~angle edge math straightedge|📐 a triangular ruler~angle math set slide triangle|✂️ a scissors~cut cutting paper tool|🗃️ b card file box|🗄️ b file cabinet~filing paper|🗑️ b wastebasket~can garbage trash|🔒 a locked~closed private|🔓 a unlocked~cracked open|🔏 a locked with pen~ink nib privacy|🔐 a locked with key~bike closed secure|🔑 a key~keys lock major password unlock|🗝️ b old key~clue lock|🪍 r net with handle~catch collect mesh trap|🔨 a hammer~home improvement repairs tool|🪓 i axe~chop hatchet split wood|⛏️ b pick~hammer mining tool|⚒️ c hammer and pick~tool|🛠️ b hammer and wrench~spanner tool|🗡️ b dagger~knife weapon|⚔️ c crossed swords~weapon|💣 a bomb~boom comic dangerous explosion hot|🪃 k boomerang~rebound repercussion weapon|🏹 c bow and arrow~sagittarius archer archery tool weapon zodiac|🛡️ b shield~weapon|🪚 k carpentry saw~carpenter cut lumber tool trim|🔧 a wrench~home improvement spanner tool|🪛 k screwdriver~flathead handy tool|🔩 a nut and bolt~home improvement tool|⚙️ c gear~cog cogwheel tool|🗜️ b clamp~compress tool vice|⚖️ c balance scale~libra justice scales tool weight zodiac|🦯 i white cane~accessibility blind probing|🔗 a link~links|⛓️‍💥 o broken chain~break breaking cuffs freedom|⛓️ b chains|🪝 k hook~catch crook curve ensnare point selling|🧰 h toolbox~chest mechanic red|🧲 h magnet~attraction horseshoe magnetic negative positive shape u|🪜 k ladder~climb rung step|🪏 p shovel~bury dig garden hole plant scoop snow spade|⚗️ c alembic~chemistry tool|🧪 h test tube~chemist chemistry experiment lab science|🧫 h petri dish~bacteria biologist biology culture lab|🧬 h dna~biologist evolution gene genetics life|🔬 c microscope~experiment lab science tool|🔭 c telescope~contact extraterrestrial science tool|📡 a satellite antenna~aliens contact dish science|💉 a syringe~doctor flu medicine needle shot sick tool vaccination|🩸 i drop of blood~bleed donation injury medicine menstruation|💊 a pill~doctor drugs medicated medicine pills sick vitamin|🩹 i adhesive bandage|🩼 m crutch~aid cane disability help hurt injured mobility stick|🩺 i stethoscope~doctor heart medicine|🩻 m x-ray~bones doctor medical skeleton skull xray|🚪 a door~back closet front|🛗 k elevator~accessibility hoist lift|🪞 k mirror~makeup reflection reflector speculum|🪟 k window~air frame fresh opening transparent view|🛏️ b bed~hotel sleep|🛋️ b couch and lamp~hotel|🪑 i chair~seat sit|🚽 a toilet~bathroom|🪠 k plunger~cup force plumber poop suction toilet|🚿 c shower~water|🛁 c bathtub|🪤 k mouse trap~bait cheese lure mousetrap snare|🪒 i razor~sharp shave|🧴 h lotion bottle~moisturizer shampoo sunscreen|🧷 h safety pin~diaper punk rock|🧹 h broom~cleaning sweeping witch|🧺 h basket~farming laundry picnic|🧻 h roll of paper~toilet towels|🪣 k bucket~cask pail vat|🧼 h soap~bar bathing clean cleaning lather soapdish|🫧 m bubbles~burp clean floating pearl soap underwater|🪥 k toothbrush~bathroom clean dental hygiene teeth toiletry|🧽 h sponge~absorbing cleaning porous soak|🧯 h fire extinguisher~quench|🛒 e shopping cart~trolley|🚬 a cigarette~smoking|⚰️ c coffin~dead death vampire|🪦 k headstone~cemetery dead grave graveyard memorial rip tomb tombstone|⚱️ c funeral urn~ashes death|🧿 h nazar amulet~bead blue charm evil-eye talisman|🪬 m hamsa~fatima mary miriam amulet fortune guide hand palm protect protection|🗿 a moai~face moyai statue stoneface travel|🪧 k placard~demonstration notice picket plaque protest sign|🪪 m identification card~credentials document license security
+Symbols	🏧 a ATM sign~automated bank cash money teller|🚮 c litter in bin sign~litterbin|🚰 c potable water~drinking|♿ a wheelchair symbol~access handicap|🚹 a men’s room~wc bathroom lavatory man restroom toilet|🚺 a women’s room~wc bathroom lavatory restroom toilet woman|🚻 a restroom~wc bathroom lavatory toilet|🚼 a baby symbol~changing|🚾 a water closet~wc bathroom lavatory restroom toilet|🛂 c passport control|🛃 c customs~packing|🛄 c baggage claim~arrived bags case checked journey packing plane ready travel trip|🛅 c left luggage~baggage case locker|⚠️ a warning~caution|🚸 c children crossing~pedestrian traffic|⛔ a no entry~do fail forbidden not pass prohibited traffic|🚫 a prohibited~entry forbidden no not smoke|🚳 c no bicycles~bike forbidden not prohibited|🚭 a no smoking~forbidden not prohibited smoke|🚯 c no littering~forbidden not prohibited|🚱 c non-potable water~dry non-drinking prohibited|🚷 c no pedestrians~forbidden not prohibited|📵 c no mobile phones~cell forbidden not prohibited telephone|🔞 a no one under eighteen~18 age forbidden not prohibited restriction underage|☢️ c radioactive~sign|☣️ c biohazard~sign|⬆️ a up arrow~cardinal direction north|↗️ a up-right arrow~direction intercardinal northeast|➡️ a right arrow~cardinal direction east|↘️ a down-right arrow~direction intercardinal southeast|⬇️ a down arrow~cardinal direction south|↙️ a down-left arrow~direction intercardinal southwest|⬅️ a left arrow~cardinal direction west|↖️ a up-left arrow~direction intercardinal northwest|↕️ a up-down arrow|↔️ a left-right arrow|↩️ a right arrow curving left|↪️ a left arrow curving right|⤴️ a right arrow curving up|⤵️ a right arrow curving down|🔃 a clockwise vertical arrows~refresh reload|🔄 c counterclockwise arrows button~again anticlockwise deja refresh rewindershins vu|🔙 a BACK arrow|🔚 a END arrow|🔛 a ON! arrow~mark|🔜 a SOON arrow~brb omw|🔝 a TOP arrow~homie up|🛐 c place of worship~pray religion|⚛️ c atom symbol~atheist|🕉️ b om~hindu religion|✡️ b star of David~jew jewish judaism religion|☸️ b wheel of dharma~buddhist religion|☯️ b yin yang~difficult lives religion tao taoist total yinyang|✝️ b latin cross~christian christ religion|☦️ c orthodox cross~christian religion|☪️ b star and crescent~muslim islam ramadan religion|☮️ c peace symbol~healing peaceful|🕎 c menorah~candelabrum candlestick hanukkah jewish judaism religion|🔯 a dotted six-pointed star~fortune jewish judaism|🪯 n khanda~deg fateh khalsa sikh sikhism tegh religion|♈ a Aries~horoscope ram zodiac|♉ a Taurus~bull horoscope ox zodiac|♊ a Gemini~horoscope twins zodiac|♋ a Cancer~crab horoscope zodiac|♌ a Leo~horoscope lion zodiac|♍ a Virgo~horoscope zodiac|♎ a Libra~balance horoscope justice scales zodiac|♏ a Scorpio~scorpius horoscope scorpion zodiac|♐ a Sagittarius~archer horoscope zodiac|♑ a Capricorn~goat horoscope zodiac|♒ a Aquarius~bearer horoscope water zodiac|♓ a Pisces~fish horoscope zodiac|⛎ a Ophiuchus~bearer serpent snake zodiac|🔀 c shuffle tracks button~arrow crossed|🔁 c repeat button~arrow clockwise|🔂 c repeat single button~arrow clockwise once|▶️ a play button~arrow right triangle|⏩ a fast-forward button~arrow double|⏭️ b next track button~arrow scene triangle|⏯️ c play or pause button~arrow right triangle|◀️ a reverse button~arrow left triangle|⏪ a fast reverse button~arrow double rewind|⏮️ b last track button~arrow previous scene triangle|🔼 a upwards button~arrow red|⏫ a fast up button~arrow double|🔽 a downwards button~arrow red|⏬ a fast down button~arrow double|⏸️ b pause button~bar double vertical|⏹️ b stop button~square|⏺️ b record button~circle|⏏️ c eject button|🎦 a cinema~camera film movie|🔅 c dim button~brightness low|🔆 c bright button~brightness light|📶 a antenna bars~cell communication mobile phone signal telephone|🛜 n wireless~broadband computer connectivity hotspot internet network router smartphone wi-fi wifi wlan|📳 a vibration mode~cell communication mobile phone telephone|📴 a mobile phone off~cell telephone|♀️ f female sign~woman|♂️ f male sign~man|⚧️ k transgender symbol|✖️ a multiply~cancel multiplication sign x ×|➕ a plus~+|➖ a minus~- heavy math sign −|➗ a divide~division heavy math sign ÷|🟰 m heavy equals sign~answer equality math|♾️ h infinity~forever unbounded universal|‼️ a double exclamation mark~! !! bangbang punctuation|⁉️ a exclamation question mark~! !? ? interrobang punctuation|❓ a red question mark~? punctuation|❔ a white question mark~? outlined punctuation|❕ a white exclamation mark~! bang outlined punctuation|❗ a red exclamation mark~! bang punctuation|〰️ a wavy dash~punctuation|💱 a currency exchange~bank money|💲 a heavy dollar sign~billion cash charge currency million money pay|⚕️ f medical symbol~aesculapius medicine staff|♻️ a recycling symbol~recycle|⚜️ c fleur-de-lis~knights|🔱 a trident emblem~anchor poseidon ship tool|📛 a name badge|🔰 a Japanese symbol for beginner~chevron green leaf tool yellow|⭕ a hollow red circle~heavy large|✅ a check mark button~checked checkmark complete completed done fixed tick ✓|☑️ a check box with check~ballot checked done off tick ✓|✔️ a check mark~checked checkmark done heavy tick ✓|❌ a cross mark~cancel multiplication multiply x × no|❎ a cross mark button~multiplication multiply square x ×|➰ a curly loop|➿ c double curly loop|〽️ a part alternation mark|✳️ a eight-spoked asterisk~*|✴️ a eight-pointed star~*|❇️ a sparkle~*|©️ a copyright|®️ a registered|™️ a trade mark~tm trademark|🫟 p splatter~drip holi ink liquid mess paint spill stain|#️⃣ a keycap: #|*️⃣ d keycap: *|0️⃣ a keycap: 0~zero|1️⃣ a keycap: 1~one|2️⃣ a keycap: 2~two|3️⃣ a keycap: 3~three|4️⃣ a keycap: 4~four|5️⃣ a keycap: 5~five|6️⃣ a keycap: 6~six|7️⃣ a keycap: 7~seven|8️⃣ a keycap: 8~eight|9️⃣ a keycap: 9~nine|🔟 a keycap: 10|🔠 a input latin uppercase~abcd letters|🔡 a input latin lowercase~abcd letters|🔢 a input numbers~1234|🔣 a input symbols~% & ♪ 〒|🔤 a input latin letters~abc alphabet|🅰️ a A button (blood type)|🆎 a AB button (blood type)|🅱️ a B button (blood type)|🆑 a CL button|🆒 a COOL button|🆓 a FREE button|ℹ️ a information|🆔 a ID button~identity|Ⓜ️ a circled M|🆕 a NEW button|🆖 a NG button|🅾️ a O button (blood type)|🆗 a OK button~okay|🅿️ a P button~parking|🆘 a SOS button~help|🆙 a UP! button~mark|🆚 a VS button~versus|🈁 a Japanese “here” button~katakana|🈂️ a Japanese “service charge” button~katakana|🈷️ a Japanese “monthly amount” button~ideograph|🈶 a Japanese “not free of charge” button~ideograph|🈯 a Japanese “reserved” button~ideograph|🉐 a Japanese “bargain” button~ideograph|🈹 a Japanese “discount” button~ideograph|🈚 a Japanese “free of charge” button~ideograph|🈲 a Japanese “prohibited” button~ideograph|🉑 a Japanese “acceptable” button~ideograph|🈸 a Japanese “application” button~ideograph|🈴 a Japanese “passing grade” button~ideograph|🈳 a Japanese “vacancy” button~ideograph|㊗️ a Japanese “congratulations” button~ideograph|㊙️ a Japanese “secret” button~ideograph|🈺 a Japanese “open for business” button~ideograph|🈵 a Japanese “no vacancy” button~ideograph|🔴 a red circle~geometric|🟠 i orange circle|🟡 i yellow circle|🟢 i green circle|🔵 a blue circle~geometric|🟣 i purple circle|🟤 i brown circle|⚫ a black circle~geometric|⚪ a white circle~geometric|🟥 i red square~card penalty|🟧 i orange square|🟨 i yellow square~card penalty|🟩 i green square|🟦 i blue square|🟪 i purple square|🟫 i brown square|⬛ a black large square~geometric|⬜ a white large square~geometric|◼️ a black medium square~geometric|◻️ a white medium square~geometric|◾ a black medium-small square~geometric|◽ a white medium-small square~geometric|▪️ a black small square~geometric|▫️ a white small square~geometric|🔶 a large orange diamond~geometric|🔷 a large blue diamond~geometric|🔸 a small orange diamond~geometric|🔹 a small blue diamond~geometric|🔺 a red triangle pointed up~geometric|🔻 a red triangle pointed down~geometric|💠 a diamond with a dot~comic geometric|🔘 a radio button~geometric|🔳 a white square button~geometric outlined|🔲 a black square button~geometric
+Flags	🏁 a chequered flag~checkered finish flags game race racing sport win|🚩 a triangular flag~construction golf post|🎌 a crossed flags~japanese celebration|🏴 c black flag~waving|🏳️ b white flag~waving|🏳️‍🌈 f rainbow flag~bisexual gay genderqueer glbt glbtq lesbian lgbt lgbtq lgbtqia pride queer trans transgender|🏳️‍⚧️ k transgender flag~blue light pink white|🏴‍☠️ h pirate flag~jolly roger plunder treasure|🇦🇨 d flag: Ascension Island~ac|🇦🇩 d flag: Andorra~ad|🇦🇪 d flag: United Arab Emirates~ae|🇦🇫 d flag: Afghanistan|🇦🇬 d flag: Antigua & Barbuda|🇦🇮 d flag: Anguilla~ai|🇦🇱 d flag: Albania|🇦🇲 d flag: Armenia~am|🇦🇴 d flag: Angola~ao|🇦🇶 d flag: Antarctica~aq|🇦🇷 d flag: Argentina|🇦🇸 d flag: American Samoa~as|🇦🇹 d flag: Austria~at|🇦🇺 d flag: Australia|🇦🇼 d flag: Aruba~aw|🇦🇽 d flag: Åland Islands~ax|🇦🇿 d flag: Azerbaijan|🇧🇦 d flag: Bosnia & Herzegovina~ba|🇧🇧 d flag: Barbados~bb|🇧🇩 d flag: Bangladesh~bd|🇧🇪 d flag: Belgium|🇧🇫 d flag: Burkina Faso~bf|🇧🇬 d flag: Bulgaria~bg|🇧🇭 d flag: Bahrain~bh|🇧🇮 d flag: Burundi~bi|🇧🇯 d flag: Benin~bj|🇧🇱 d flag: St. Barthélemy~bl|🇧🇲 d flag: Bermuda~bm|🇧🇳 d flag: Brunei~bn|🇧🇴 d flag: Bolivia|🇧🇶 d flag: Caribbean Netherlands~bq|🇧🇷 d flag: Brazil|🇧🇸 d flag: Bahamas~bs|🇧🇹 d flag: Bhutan~bt|🇧🇻 d flag: Bouvet Island~bv|🇧🇼 d flag: Botswana~bw|🇧🇾 d flag: Belarus~by|🇧🇿 d flag: Belize~bz|🇨🇦 d flag: Canada|🇨🇨 d flag: Cocos (Keeling) Islands~cc|🇨🇩 d flag: Congo - Kinshasa~cd|🇨🇫 d flag: Central African Republic~cf|🇨🇬 d flag: Congo - Brazzaville~cg|🇨🇭 d flag: Switzerland~ch|🇨🇮 d flag: Côte d’Ivoire~ci|🇨🇰 d flag: Cook Islands~ck|🇨🇱 d flag: Chile~cl|🇨🇲 d flag: Cameroon~cm|🇨🇳 a flag: China~cn|🇨🇴 d flag: Colombia|🇨🇵 d flag: Clipperton Island~cp|🇨🇶 p flag: Sark~cq|🇨🇷 d flag: Costa Rica~cr|🇨🇺 d flag: Cuba|🇨🇻 d flag: Cape Verde~cv|🇨🇼 d flag: Curaçao~cw|🇨🇽 d flag: Christmas Island~cx|🇨🇾 d flag: Cyprus|🇨🇿 d flag: Czechia|🇩🇪 a flag: Germany~de|🇩🇬 d flag: Diego Garcia~dg|🇩🇯 d flag: Djibouti|🇩🇰 d flag: Denmark~dk|🇩🇲 d flag: Dominica~dm|🇩🇴 d flag: Dominican Republic|🇩🇿 d flag: Algeria~dz|🇪🇦 d flag: Ceuta & Melilla~ea|🇪🇨 d flag: Ecuador|🇪🇪 d flag: Estonia~ee|🇪🇬 d flag: Egypt|🇪🇭 d flag: Western Sahara~eh|🇪🇷 d flag: Eritrea|🇪🇸 a flag: Spain~es|🇪🇹 d flag: Ethiopia|🇪🇺 d flag: European Union|🇫🇮 d flag: Finland|🇫🇯 d flag: Fiji~fj|🇫🇰 d flag: Falkland Islands~fk|🇫🇲 d flag: Micronesia~fm|🇫🇴 d flag: Faroe Islands~fo|🇫🇷 a flag: France|🇬🇦 d flag: Gabon|🇬🇧 a flag: United Kingdom~gb|🇬🇩 d flag: Grenada~gd|🇬🇪 d flag: Georgia|🇬🇫 d flag: French Guiana~gf|🇬🇬 d flag: Guernsey~gg|🇬🇭 d flag: Ghana|🇬🇮 d flag: Gibraltar|🇬🇱 d flag: Greenland~gl|🇬🇲 d flag: Gambia~gm|🇬🇳 d flag: Guinea~gn|🇬🇵 d flag: Guadeloupe~gp|🇬🇶 d flag: Equatorial Guinea~gq|🇬🇷 d flag: Greece|🇬🇸 d flag: South Georgia & South Sandwich Islands~gs|🇬🇹 d flag: Guatemala~gt|🇬🇺 d flag: Guam|🇬🇼 d flag: Guinea-Bissau~gw|🇬🇾 d flag: Guyana~gy|🇭🇰 d flag: Hong Kong SAR China~hk|🇭🇲 d flag: Heard Island & McDonald Islands~hm|🇭🇳 d flag: Honduras~hn|🇭🇷 d flag: Croatia~hr|🇭🇹 d flag: Haiti~ht|🇭🇺 d flag: Hungary|🇮🇨 d flag: Canary Islands~ic|🇮🇩 d flag: Indonesia~id|🇮🇪 d flag: Ireland~ie|🇮🇱 d flag: Israel~il|🇮🇲 d flag: Isle of Man~im|🇮🇳 d flag: India|🇮🇴 d flag: British Indian Ocean Territory~io|🇮🇶 d flag: Iraq~iq|🇮🇷 d flag: Iran|🇮🇸 d flag: Iceland~is|🇮🇹 a flag: Italy|🇯🇪 d flag: Jersey|🇯🇲 d flag: Jamaica~jm|🇯🇴 d flag: Jordan|🇯🇵 a flag: Japan~jp|🇰🇪 d flag: Kenya|🇰🇬 d flag: Kyrgyzstan~kg|🇰🇭 d flag: Cambodia~kh|🇰🇮 d flag: Kiribati|🇰🇲 d flag: Comoros~km|🇰🇳 d flag: St. Kitts & Nevis~kn|🇰🇵 d flag: North Korea~kp|🇰🇷 a flag: South Korea~kr|🇰🇼 d flag: Kuwait~kw|🇰🇾 d flag: Cayman Islands~ky|🇰🇿 d flag: Kazakhstan~kz|🇱🇦 d flag: Laos|🇱🇧 d flag: Lebanon~lb|🇱🇨 d flag: St. Lucia~lc|🇱🇮 d flag: Liechtenstein|🇱🇰 d flag: Sri Lanka~lk|🇱🇷 d flag: Liberia~lr|🇱🇸 d flag: Lesotho~ls|🇱🇹 d flag: Lithuania~lt|🇱🇺 d flag: Luxembourg|🇱🇻 d flag: Latvia~lv|🇱🇾 d flag: Libya~ly|🇲🇦 d flag: Morocco~ma|🇲🇨 d flag: Monaco~mc|🇲🇩 d flag: Moldova~md|🇲🇪 d flag: Montenegro~me|🇲🇫 d flag: St. Martin~mf|🇲🇬 d flag: Madagascar~mg|🇲🇭 d flag: Marshall Islands~mh|🇲🇰 d flag: North Macedonia~mk|🇲🇱 d flag: Mali~ml|🇲🇲 d flag: Myanmar (Burma)~mm|🇲🇳 d flag: Mongolia~mn|🇲🇴 d flag: Macao SAR China~mo|🇲🇵 d flag: Northern Mariana Islands~mp|🇲🇶 d flag: Martinique~mq|🇲🇷 d flag: Mauritania~mr|🇲🇸 d flag: Montserrat~ms|🇲🇹 d flag: Malta~mt|🇲🇺 d flag: Mauritius~mu|🇲🇻 d flag: Maldives~mv|🇲🇼 d flag: Malawi~mw|🇲🇽 d flag: Mexico~mx|🇲🇾 d flag: Malaysia~my|🇲🇿 d flag: Mozambique~mz|🇳🇦 d flag: Namibia|🇳🇨 d flag: New Caledonia~nc|🇳🇪 d flag: Niger~ne|🇳🇫 d flag: Norfolk Island~nf|🇳🇬 d flag: Nigeria~ng|🇳🇮 d flag: Nicaragua|🇳🇱 d flag: Netherlands~nl|🇳🇴 d flag: Norway|🇳🇵 d flag: Nepal~np|🇳🇷 d flag: Nauru~nr|🇳🇺 d flag: Niue~nu|🇳🇿 d flag: New Zealand~nz|🇴🇲 d flag: Oman|🇵🇦 d flag: Panama|🇵🇪 d flag: Peru|🇵🇫 d flag: French Polynesia~pf|🇵🇬 d flag: Papua New Guinea~pg|🇵🇭 d flag: Philippines|🇵🇰 d flag: Pakistan~pk|🇵🇱 d flag: Poland~pl|🇵🇲 d flag: St. Pierre & Miquelon~pm|🇵🇳 d flag: Pitcairn Islands~pn|🇵🇷 d flag: Puerto Rico~pr|🇵🇸 d flag: Palestinian Territories~ps|🇵🇹 d flag: Portugal~pt|🇵🇼 d flag: Palau~pw|🇵🇾 d flag: Paraguay~py|🇶🇦 d flag: Qatar|🇷🇪 d flag: Réunion~re|🇷🇴 d flag: Romania|🇷🇸 d flag: Serbia~rs|🇷🇺 a flag: Russia|🇷🇼 d flag: Rwanda|🇸🇦 d flag: Saudi Arabia|🇸🇧 d flag: Solomon Islands~sb|🇸🇨 d flag: Seychelles~sc|🇸🇩 d flag: Sudan~sd|🇸🇪 d flag: Sweden~se|🇸🇬 d flag: Singapore~sg|🇸🇭 d flag: St. Helena, Ascension & Tristan da Cunha~sh|🇸🇮 d flag: Slovenia~si|🇸🇯 d flag: Svalbard & Jan Mayen~sj|🇸🇰 d flag: Slovakia~sk|🇸🇱 d flag: Sierra Leone~sl|🇸🇲 d flag: San Marino~sm|🇸🇳 d flag: Senegal~sn|🇸🇴 d flag: Somalia|🇸🇷 d flag: Suriname~sr|🇸🇸 d flag: South Sudan~ss|🇸🇹 d flag: São Tomé & Príncipe~st|🇸🇻 d flag: El Salvador~sv|🇸🇽 d flag: Sint Maarten~sx|🇸🇾 d flag: Syria|🇸🇿 d flag: Eswatini~sz|🇹🇦 d flag: Tristan da Cunha|🇹🇨 d flag: Turks & Caicos Islands~tc|🇹🇩 d flag: Chad~td|🇹🇫 d flag: French Southern and Antarctic Lands~tf|🇹🇬 d flag: Togo~tg|🇹🇭 d flag: Thailand|🇹🇯 d flag: Tajikistan~tj|🇹🇰 d flag: Tokelau~tk|🇹🇱 d flag: Timor-Leste~tl|🇹🇲 d flag: Turkmenistan~tm|🇹🇳 d flag: Tunisia~tn|🇹🇴 d flag: Tonga|🇹🇷 d flag: Türkiye~tr|🇹🇹 d flag: Trinidad & Tobago~tt|🇹🇻 d flag: Tuvalu~tv|🇹🇼 d flag: Taiwan~tw|🇹🇿 d flag: Tanzania~tz|🇺🇦 d flag: Ukraine~ua|🇺🇬 d flag: Uganda|🇺🇲 d flag: U.S. Outlying Islands~um|🇺🇳 f flag: United Nations|🇺🇸 a flag: United States~us|🇺🇾 d flag: Uruguay~uy|🇺🇿 d flag: Uzbekistan|🇻🇦 d flag: Vatican City|🇻🇨 d flag: St. Vincent & Grenadines~vc|🇻🇪 d flag: Venezuela|🇻🇬 d flag: British Virgin Islands~vg|🇻🇮 d flag: U.S. Virgin Islands|🇻🇳 d flag: Vietnam~vn|🇻🇺 d flag: Vanuatu~vu|🇼🇫 d flag: Wallis & Futuna~wf|🇼🇸 d flag: Samoa~ws|🇽🇰 d flag: Kosovo~xk|🇾🇪 d flag: Yemen|🇾🇹 d flag: Mayotte~yt|🇿🇦 d flag: South Africa~za|🇿🇲 d flag: Zambia~zm|🇿🇼 d flag: Zimbabwe~zw|🏴󠁧󠁢󠁥󠁮󠁧󠁿 g flag: England~gbeng|🏴󠁧󠁢󠁳󠁣󠁴󠁿 g flag: Scotland~gbsct|🏴󠁧󠁢󠁷󠁬󠁳󠁿 g flag: Wales~gbwls
 </script>
 </body>
 </html>
