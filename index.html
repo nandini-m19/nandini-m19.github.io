@@ -1768,6 +1768,10 @@ const NOTIFY = {
 const NTFY = {
   topic: "secureline-dineshnan"
 };
+/* Since Dec 2026 ntfy.sh refuses publishes sent from web pages (403 "blocked"),
+   so pushes and mailbox writes go through our own relay, which hands them to
+   ntfy.sh unchanged. Reading the mailbox still goes straight to ntfy.sh. */
+const NTFY_SEND = "https://duonode-push.duonode-relay.workers.dev/";
 
 const $ = id => document.getElementById(id);
 const enc = new TextEncoder();
@@ -2687,7 +2691,7 @@ async function boxOut(r){
     for(let i=0;i<n;i++){
       const body="dn1|"+r.id+"|"+i+"|"+n+"|"+ct.slice(i*BOX_PART,(i+1)*BOX_PART);
       let res=null;
-      try{ res=await fetch("https://ntfy.sh/"+boxTopic,{method:"POST",body,keepalive:true}); }catch(e){}
+      try{ res=await fetch(NTFY_SEND+boxTopic,{method:"POST",body,keepalive:true}); }catch(e){}
       if(!res||!res.ok){
         if(res&&res.status===429) boxBackoff=Date.now()+10*60*1000;   // ntfy rate limit: try later
         return;
@@ -3747,7 +3751,7 @@ function ntfyPing(text,title){
      that wakes a sleeping phone. */
   const q="?title="+encodeURIComponent(title||"DuoNode")+"&priority=high&tags=green_circle"+
           "&click="+encodeURIComponent(location.origin+location.pathname);
-  const url="https://ntfy.sh/"+encodeURIComponent(NTFY.topic)+q;
+  const url=NTFY_SEND+encodeURIComponent(NTFY.topic)+q;
   const body=String(text).slice(0,200);
   return new Promise(done=>{
     let tries=0;
